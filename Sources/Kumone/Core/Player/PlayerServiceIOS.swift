@@ -53,6 +53,9 @@ final class PlayerService: ObservableObject {
         guard awaitingPair else { return }
         awaitingPair = false
         guard isPlaying else { return }
+        #if os(iOS)
+        matchCurrentUSBRate()
+        #endif
         if let flacPlayer { flacPlayer.play() }
         else if engine.currentItem != nil && !pairSeeking { engine.play() }
         scrobbleStartIfNeeded()
@@ -61,11 +64,17 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Observable state
 
+    // 来源属于整条队列，插播、下一首、移除和重排均不改写。
+    @Published private(set) var playlistOrigin: QueuePlaylistOrigin?
     @Published private(set) var queue: [Track] = []
     @Published private(set) var shuffledQueue: [Track] = []
     @Published private(set) var playNextList: [Track] = []
     @Published private(set) var currentIndex = -1
-    @Published private(set) var currentTrack: Track?
+    @Published private(set) var currentTrack: Track? {
+        didSet {
+            DurationReporter.shared.onTrackChanged(currentTrack, sourceID: source.sourceID, isPlaying: isPlaying)
+        }
+    }
 
     /// 这一首当前正在播的那条流：URL、实际档位、命中平台。
     /// 下载档位与它同一档位时直接复用同一份字节（见 `MusicAPI.playbackSharedDownloadResource`），
@@ -97,7 +106,11 @@ final class PlayerService: ObservableObject {
 
     private var playbackAccountID: Int?
     @Published private(set) var source: PlaySource = .none
-    @Published private(set) var isPlaying = false
+    @Published private(set) var isPlaying = false {
+        didSet {
+            DurationReporter.shared.onPlayingChanged(isPlaying, track: currentTrack, sourceID: source.sourceID, progress: progress)
+        }
+    }
     @Published private(set) var isBuffering = false
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var servedQuality: String?
@@ -114,10 +127,25 @@ final class PlayerService: ObservableObject {
     /// Passthrough to the clock so existing `progress` reads/writes keep working.
     var progress: TimeInterval {
         get { clock.progress }
-        set { clock.progress = newValue }
+        set {
+            clock.progress = newValue
+            DurationReporter.shared.onProgressUpdated(newValue)
+        }
     }
+    // 包含正在播放的一遍。0 表示未设限，有限次数只对当前歌曲生效。
+    @Published private(set) var repeatPassesLeft = 0
+    private var repeatsCurrentPass: Bool { repeatMode == .one && repeatPassesLeft != 1 }
+    private var wrapsQueue: Bool { repeatMode == .all || repeatPassesLeft == 1 }
+    private var savedRepeatMode: RepeatMode { repeatPassesLeft > 0 ? .all : repeatMode }
     @Published var repeatMode: RepeatMode = .all {
-        didSet { UserDefaults.standard.set(repeatMode.rawValue, forKey: preferencePrefix + "repeat") }
+        didSet {
+            if repeatMode != .one { repeatPassesLeft = 0 }
+            UserDefaults.standard.set(savedRepeatMode.rawValue, forKey: preferencePrefix + "repeat")
+        }
+    }
+
+    private func finishCountedRepeat() {
+        if repeatPassesLeft > 0 { repeatMode = .all }
     }
 
     @Published private(set) var shuffleEnabled = false
@@ -130,14 +158,32 @@ final class PlayerService: ObservableObject {
 
     @Published private(set) var isFMMode = false
     @Published private(set) var fmUpcoming: [Track] = []
+    @Published private(set) var styleRadio: SimilarStyleRadio? {
+        willSet { styleRadio?.loading?.cancel(); styleRadio?.retry?.cancel() }
+    }
+    var isStyleRadioMode: Bool { styleRadio != nil }
+    private var isRadioSession: Bool { isFMMode || styleRadio != nil }
     private var fmRequestID: UUID?
     @Published private(set) var activeQishuiScene: QishuiListeningScene?
     private var qishuiFeedState: QishuiFeedState?
     /// Where playback was most recently started from, newest first —
     /// surfaced as "Recently Played" in the Dock menu.
     @Published private(set) var recentContexts: [PlayContext] = []
-    @Published private(set) var lyrics: ParsedLyrics?
-    @Published private(set) var chorusSegments: [ChorusSegment] = []
+    @Published private(set) var lyrics: ParsedLyrics? {
+        didSet {
+            if lyrics == nil {
+                readingTask?.cancel()
+                manualJyutpingTrack = nil
+            }
+        }
+    }
+    private var lyricRequestID = UUID()
+    private var readingTask: Task<Void, Never>?
+    private var manualJyutpingTrack: Int?
+    @Published private var catalogueChorus: [ChorusSegment] = []
+    var chorusSegments: [ChorusSegment] {
+        catalogueChorus.isEmpty ? (lyrics?.estimatedChorus ?? []) : catalogueChorus
+    }
     @Published private(set) var isLoadingLyrics = false
     @Published var activePanel: RightPanel?
     @Published var showNowPlaying = false
@@ -160,6 +206,27 @@ final class PlayerService: ObservableObject {
     @Published private(set) var stationPlaceholder: Track?
     var miniPlayerTrack: Track? {
         currentTrack ?? stationPlaceholder
+    }
+
+    /// 迷你条右滑预览的上一首（与 `previous()` 逻辑一致）。
+    var previousPreviewTrack: Track? {
+        guard !isRadioSession, !activeQueue.isEmpty else { return nil }
+        let idx = currentIndex - 1
+        if idx >= 0, idx < activeQueue.count { return activeQueue[idx] }
+        if repeatMode == .all { return activeQueue.last }
+        return nil
+    }
+
+    /// 迷你条左滑预览的下一首（与 `advanceToNext()` 逻辑一致）。
+    var nextPreviewTrack: Track? {
+        if usesOfflineQueue { return nextCandidates(limit: 1).first?.track }
+        if let inserted = playNextList.first { return inserted }
+        if isRadioSession { return fmUpcoming.first }
+        guard !activeQueue.isEmpty else { return nil }
+        let idx = currentIndex + 1
+        if idx < activeQueue.count { return activeQueue[idx] }
+        if repeatMode == .all { return activeQueue.first }
+        return nil
     }
 
     private func finishStationRequest() {
@@ -188,6 +255,9 @@ final class PlayerService: ObservableObject {
                 let seconds = self.duration > 0 ? min(max(0, rawSeconds), self.duration) : max(0, rawSeconds)
 
                 // 歌词每个 tick 跟进；进度条按 0.45s 更新，锁屏由系统时钟推进。
+                if seconds > 0, let station = self.styleRadio, !self.fmPlayingInsertion, let track = self.currentTrack {
+                    station.didPlay(track)
+                }
                 self.updateLyricsCursor(at: seconds)
                 if abs(seconds - self.progress) > 0.45 {
                     self.progress = seconds
@@ -244,6 +314,7 @@ final class PlayerService: ObservableObject {
     /// 切歌过渡中：界面据此显示一个紧凑的「加载中」，而不是整块重排。
     @Published private(set) var isSwitchingTrack = false
     private var fadeTask: Task<Void, Never>?
+    private var isFadingOut = false
 
     /// 当前输出音量（用户音量 × 淡入淡出系数）。两套播放器各自设置。
     private func applyOutputVolume(_ value: Float) {
@@ -254,6 +325,7 @@ final class PlayerService: ObservableObject {
     /// 新歌起播：从 0 淡到用户音量，避免「砰」地一声直接满音量。
     private func fadeIn(duration: TimeInterval = 0.32) {
         fadeTask?.cancel()
+        isFadingOut = false
         let target = volume
         guard target > 0 else { return }
         let steps = max(1, Int(duration / 0.03))
@@ -269,15 +341,21 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    /// 末尾渐弱：最后 0.3 秒把音量压到 0，和下一首的淡入接上。
+    /// 末尾渐弱：最后 0.3 秒把音量压到 0，和下一首的淡入接上；
+    /// 若单曲循环或回拖进度离开末尾渐弱区间，则立刻恢复为用户音量。
     private func fadeOutIfNeeded(remaining: TimeInterval) {
         #if os(iOS)
         checkMix(remaining: remaining)
         if mixAutomation != nil { return }
         #endif
-        guard duration > 3, remaining > 0, remaining <= 0.3, isPlaying else { return }
-        let factor = Float(max(0, remaining / 0.3))
-        applyOutputVolume(volume * factor)
+        if duration > 3, remaining > 0, remaining <= 0.3, isPlaying {
+            isFadingOut = true
+            let factor = Float(max(0, remaining / 0.3))
+            applyOutputVolume(volume * factor)
+        } else if isFadingOut, remaining > 0.3 {
+            isFadingOut = false
+            applyOutputVolume(volume)
+        }
     }
     private var pendingAudioResourceLoader: CachingAudioResourceLoader?
     private var audioCacheLease: UUID?
@@ -353,15 +431,7 @@ final class PlayerService: ObservableObject {
         repeatMode = defaults.string(forKey: preferencePrefix + "repeat") == RepeatMode.one.rawValue ? .one : .all
 
         #if os(iOS)
-        if !second {
-            do {
-                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default,
-                    options: SettingsManager.shared.allowConcurrentPlayback ? [.mixWithOthers] : [])
-                try AVAudioSession.sharedInstance().setActive(true)
-            } catch {
-                Self.resolveLog.warning("Failed to activate audio session: \(error.localizedDescription, privacy: .public)")
-            }
-        }
+        ensureAudioSessionActive()
 
         // Resume after interruptions (phone calls, WeChat voice messages, …).
         NotificationCenter.default.addObserver(
@@ -372,6 +442,15 @@ final class PlayerService: ObservableObject {
                 self?.handleAudioInterruption(note)
             }
         }
+        // mediaserverd 重置后旧的 AVPlayer / AVAudioEngine 会静音空转，必须重建会话与引擎。
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMediaServicesReset()
+            }
+        }
         // Pause when the output route disappears (headphones unplugged).
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
@@ -380,9 +459,17 @@ final class PlayerService: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self,
                       let reasonValue = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue),
-                      reason == .oldDeviceUnavailable, self.isPlaying else { return }
-                self.pause()
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
+                if reason == .oldDeviceUnavailable && self.isPlaying { self.pause() }
+                guard let port = Self.usbOutput else {
+                    Self.restoreRateAfterUSBDisconnect()
+                    return
+                }
+                // Setting a rate can trigger a configuration notification on the same DAC.
+                guard self.isPlaying, !self.awaitingPair, reason != .oldDeviceUnavailable,
+                      reason == .newDeviceAvailable || reason == .override ||
+                        Self.lastUSBDevice != port.uid else { return }
+                self.matchCurrentUSBRate()
             }
         }
         NotificationCenter.default.addObserver(
@@ -419,6 +506,123 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
+    private var itemSampleRate: Double?
+    private var rateProbe: Task<Void, Never>?
+    // Both players share the hardware clock. During overlap the primary deck owns it.
+    private static var previousPreference: Double?
+    private static var lastUSBDevice: String?
+
+    private static var usbOutput: AVAudioSessionPortDescription? {
+        AVAudioSession.sharedInstance().currentRoute.outputs.first { $0.portType == .usbAudio }
+    }
+
+    private static func restoreRateAfterUSBDisconnect() {
+        lastUSBDevice = nil
+        guard let previous = previousPreference else { return }
+        previousPreference = nil
+        do {
+            try AVAudioSession.sharedInstance().setPreferredSampleRate(previous)
+        } catch {
+            resolveLog.warning("Could not restore pre-USB sample rate: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func matchUSBRate(_ rate: Double) {
+        guard rate.isFinite, rate > 0, let port = Self.usbOutput,
+              !second || !Self.primary.isPlaying else { return }
+        let session = AVAudioSession.sharedInstance()
+        Self.lastUSBDevice = port.uid
+        guard session.sampleRate != rate || session.preferredSampleRate != rate else { return }
+        if Self.previousPreference == nil { Self.previousPreference = session.preferredSampleRate }
+        do {
+            try session.setPreferredSampleRate(rate)
+            let actual = session.sampleRate
+            if actual != rate {
+                Self.resolveLog.info("USB source \(rate, privacy: .public) Hz, session currently \(actual, privacy: .public) Hz")
+            }
+        } catch {
+            Self.resolveLog.warning("USB sample rate \(rate, privacy: .public) Hz unavailable: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func matchCurrentUSBRate() {
+        guard Self.usbOutput != nil else { return }
+        if let flacPlayer {
+            matchUSBRate(flacPlayer.sourceSampleRate)
+        } else if let item = engine.currentItem {
+            if let itemSampleRate {
+                matchUSBRate(itemSampleRate)
+                return
+            }
+            // The initial track lookup may have timed out, or USB was connected mid-song.
+            rateProbe?.cancel()
+            rateProbe = Task { @MainActor [weak self, weak item] in
+                guard let asset = item?.asset,
+                      let audio = try? await asset.loadTracks(withMediaType: .audio).first,
+                      let rate = await Self.sourceRate(audio), !Task.isCancelled,
+                      let self, let item, self.engine.currentItem === item else { return }
+                self.itemSampleRate = rate
+                if self.isPlaying && !self.awaitingPair { self.matchUSBRate(rate) }
+            }
+        }
+    }
+
+    private static func sourceRate(_ track: AVAssetTrack) async -> Double? {
+        guard let descriptions = try? await track.load(.formatDescriptions) else { return nil }
+        for description in descriptions {
+            if let rate = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee.mSampleRate,
+               rate.isFinite, rate > 0 { return rate }
+        }
+        return nil
+    }
+
+    private func bindPlayingFormat(_ player: FLACFilePlayer) {
+        player.onPlayingFormat = { [weak self] rate in self?.matchUSBRate(rate) }
+    }
+
+    /// 每次起播/恢复前重新确认 `.playback` 类别与激活态，避免冷启动失败或系统/WebView 覆盖类别后
+    /// 在静音键开启状态下出现「进度条走但无声、切歌也无声、重开才好」的现象。
+    private func ensureAudioSessionActive() {
+        let session = AVAudioSession.sharedInstance()
+        let desiredOptions: AVAudioSession.CategoryOptions = SettingsManager.shared.allowConcurrentPlayback ? [.mixWithOthers] : []
+        if !second,
+           session.category != .playback || session.mode != .default || session.categoryOptions != desiredOptions {
+            do {
+                try session.setCategory(.playback, mode: .default, options: desiredOptions)
+            } catch {
+                Self.resolveLog.warning("Failed to set audio session category: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        do {
+            try session.setActive(true)
+        } catch {
+            Self.resolveLog.warning("Failed to activate audio session: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func handleMediaServicesReset() {
+        Self.lastUSBDevice = nil
+        Self.previousPreference = nil
+        let wasPlaying = isPlaying
+        let resumePosition = livePlaybackTime
+        cancelMix()
+        stopObservingItem()
+        stopFLAC()
+        if let timeObserver {
+            engine.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        engine = AVPlayer()
+        engine.actionAtItemEnd = .pause
+        engine.allowsExternalPlayback = false
+        engine.isMuted = false
+        engine.volume = volume
+        attachPlaybackClock()
+        ensureAudioSessionActive()
+        if wasPlaying, let track = currentTrack {
+            startPlaying(track, resumeAt: resumePosition)
+        }
+    }
 
     private func handleAudioInterruption(_ note: Notification) {
         guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -444,13 +648,16 @@ final class PlayerService: ObservableObject {
             wasPlayingBeforeInterruption = false
             guard shouldResume else { return }
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            ensureAudioSessionActive()
             #endif
             if engine.currentItem == nil, flacPlayer == nil, let track = currentTrack {
                 startPlaying(track, resumeAt: progress)
                 return
             }
             isPlaying = true
+            matchCurrentUSBRate()
+            engine.isMuted = false
+            if !isFadingOut { applyOutputVolume(volume) }
             if let flacPlayer {
                 flacPlayer.play()
             } else {
@@ -470,11 +677,11 @@ final class PlayerService: ObservableObject {
     ///   playing an ad-hoc selection (search results, a single track) omit it.
     var startsWithCurrentOfficial = false
 
-    func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
+    func play(tracks: [Track], source: PlaySource, origin: QueuePlaylistOrigin? = nil, startAt track: Track? = nil,
               context: PlayContext? = nil, preferCurrentOfficial: Bool? = nil) {
         #if os(iOS)
         if let target = DualPlayback.explicitTarget, target !== self {
-            target.play(tracks: tracks, source: source, startAt: track, context: context, preferCurrentOfficial: preferCurrentOfficial)
+            target.play(tracks: tracks, source: source, origin: origin, startAt: track, context: context, preferCurrentOfficial: preferCurrentOfficial)
             return
         }
         #endif
@@ -485,10 +692,13 @@ final class PlayerService: ObservableObject {
         tracks.forEach { ExtraPlatformRouter.shared.restore($0) }
         if let context { recordRecent(context) }
         isFMMode = false
+        styleRadio = nil
         finishStationRequest()
         activeQishuiScene = nil
         qishuiFeedState = nil
         if !fmUpcoming.isEmpty { fmUpcoming = [] }
+        finishCountedRepeat()
+        playlistOrigin = origin
         queue = tracks
         self.source = source
         playNextList.removeAll()
@@ -502,8 +712,8 @@ final class PlayerService: ObservableObject {
         startPlaying(activeQueue[currentIndex])
     }
 
-    func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
-        if shuffleEnabled && !isFMMode {
+    func playShuffled(tracks: [Track], source: PlaySource, origin: QueuePlaylistOrigin? = nil, context: PlayContext? = nil) {
+        if shuffleEnabled && !isRadioSession {
             applyPlaybackMode(.loopAll)
             return
         }
@@ -511,7 +721,7 @@ final class PlayerService: ObservableObject {
         // toggleShuffle() deliberately ignores radio mode; starting a collection leaves it.
         repeatMode = .all
         shuffleEnabled = true
-        play(tracks: tracks, source: source, startAt: first, context: context)
+        play(tracks: tracks, source: source, origin: origin, startAt: first, context: context)
     }
 
     func playTrack(_ track: Track) {
@@ -528,6 +738,7 @@ final class PlayerService: ObservableObject {
     func addToPlayNext(_ track: Track, playNow: Bool = false) {
         playNextList.append(track.preferringActiveOfficial(startsWithCurrentOfficial))
         if playNow || currentTrack == nil {
+            finishCountedRepeat()
             advanceToNext(userInitiated: true)
         } else {
             ToastCenter.shared.show(String(localized: "已添加到下一首播放"))
@@ -540,15 +751,26 @@ final class PlayerService: ObservableObject {
         if isPlaying {
             pause()
             return
-        } else if let flacPlayer {
+        } else if let flacPlayer, flacPlayer.isLoaded {
+            #if os(iOS)
+            ensureAudioSessionActive()
+            matchCurrentUSBRate()
+            #endif
+            if !isFadingOut { applyOutputVolume(volume) }
             flacPlayer.play()
             isPlaying = true
             scrobbleStartIfNeeded()
-        } else if engine.currentItem == nil {
-            // Restored session: re-resolve the source.
+        } else if engine.currentItem == nil || engine.currentItem?.status == .failed {
+            // Restored session or stale/failed background item (e.g. CarPlay reconnect): re-resolve the source.
             startPlaying(track, resumeAt: progress)
             return
         } else {
+            #if os(iOS)
+            ensureAudioSessionActive()
+            matchCurrentUSBRate()
+            #endif
+            engine.isMuted = false
+            if !isFadingOut { applyOutputVolume(volume) }
             engine.play()
             isPlaying = true
             scrobbleStartIfNeeded()
@@ -564,6 +786,7 @@ final class PlayerService: ObservableObject {
         awaitingPair = false
         cancelMix()
         beginPlaybackIntent()
+        styleRadio?.retry?.cancel()
         if keepingStationDisplay { fmRequestID = nil } else { finishStationRequest() }
         cancelStallCheck()
         #if os(iOS)
@@ -580,10 +803,12 @@ final class PlayerService: ObservableObject {
 
     func next() {
         beginPlaybackIntent()
+        finishCountedRepeat()
         advanceToNext(userInitiated: true)
     }
 
     func previous() {
+        finishCountedRepeat()
         beginPlaybackIntent()
         if isFMMode { return }
         // 「上一首」就是切到上一首：不再因为已经播了几秒就先回到本曲开头。
@@ -611,11 +836,19 @@ final class PlayerService: ObservableObject {
         if index != lyricsCursor.activeIndex {
             lyricsCursor.activeIndex = index
         }
+        #if os(iOS)
+        systemSession?.advanceCarLyrics(at: seconds)
+        #endif
     }
 
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         lyricsCursor.seekRevision &+= 1
         cancelMix()
+        if duration <= 0 || duration - seconds > 0.3 {
+            fadeTask?.cancel()
+            isFadingOut = false
+            applyOutputVolume(volume)
+        }
         #if os(iOS)
         // Use the requested position, not the old player clock during an asynchronous seek.
         mixRetryAfter = .distantPast
@@ -635,16 +868,20 @@ final class PlayerService: ObservableObject {
         progress = seconds
         updateLyricsCursor(at: seconds)
         engine.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
-                    toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-            guard let completion else { return }
-            Task { @MainActor in completion() }
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                if let self, !self.isFadingOut, self.duration <= 0 || self.duration - seconds > 0.3 {
+                    self.applyOutputVolume(self.volume)
+                }
+                completion?()
+            }
         }
         self.systemSession?.updateElapsed(seconds, rate: isPlaying ? 1 : 0)
         persistState()
     }
 
     func toggleShuffle() {
-        guard !isFMMode else { return }
+        guard !isRadioSession else { return }
         repeatMode = .all
         shuffleEnabled.toggle()
         guard let current = currentTrack else { return }
@@ -666,10 +903,13 @@ final class PlayerService: ObservableObject {
 
     enum PlaybackMode { case shuffle, loopAll, loopOne }
 
-    func applyPlaybackMode(_ mode: PlaybackMode) {
-        guard !isFMMode else { return }
+    func applyPlaybackMode(_ mode: PlaybackMode, passes: Int = 0) {
+        guard !isRadioSession else { return }
         if shuffleEnabled != (mode == .shuffle) { toggleShuffle() }
+        cancelMix()
+        repeatPassesLeft = mode == .loopOne ? max(0, passes) : 0
         repeatMode = mode == .loopOne ? .one : .all
+        persistState()
     }
 
     /// Jump to a track in the upcoming list (queue panel click).
@@ -737,7 +977,7 @@ final class PlayerService: ObservableObject {
         guard let selected = upcomingCandidate(at: index, matching: trackID) else { return }
         switch selected.origin {
         case .inserted(let offset):
-            if isFMMode {
+            if isRadioSession {
                 beginPlaybackIntent()
                 finishStationRequest()
                 fmPlayingInsertion = true
@@ -806,6 +1046,7 @@ final class PlayerService: ObservableObject {
         if scene != nil, let currentTrack { stationPlaceholder = currentTrack }
         currentTrack = nil
         consecutiveFailures = 0
+        styleRadio = nil
         recordRecent(scene.map { PlayContext(kind: .fm, id: 0, name: $0.title) } ?? .fm)
         radioPlatform = target
         #if os(iOS)
@@ -825,6 +1066,8 @@ final class PlayerService: ObservableObject {
         isBuffering = true
         shuffleEnabled = false
         repeatMode = .all
+        finishCountedRepeat()
+        playlistOrigin = nil
         queue = []
         shuffledQueue = []
         playNextList = []
@@ -833,9 +1076,50 @@ final class PlayerService: ObservableObject {
         Task { await fmAdvance() }
     }
 
+    /// 独立的「相似风格漫游」入口：与私人漫游（`isFMMode` / `FMView`）严格隔离，不占用或改写私人漫游状态。
+    func startSimilarStyleRadio(seed: Track) {
+        _ = beginPlaybackIntent()
+        pausePlayback(keepingStationDisplay: false)
+        resolveGeneration += 1
+        engine.replaceCurrentItem(with: nil)
+        stopFLAC()
+        releaseCurrentPlaybackResources()
+        currentTrack = nil
+        consecutiveFailures = 0
+        isFMMode = false
+        styleRadio = SimilarStyleRadio(seed: seed)
+        radioPlatform = .netease
+        #if os(iOS)
+        fmPrefersCurrentOfficial = true
+        #else
+        fmPrefersCurrentOfficial = false
+        #endif
+        activeQishuiScene = nil
+        qishuiFeedState = nil
+        qishuiPlayed = []
+        fmRecent = []
+        fmRejected = []
+        fmUpcoming = []
+        fmPlayingInsertion = false
+        isBuffering = false
+        shuffleEnabled = false
+        repeatMode = .all
+        finishCountedRepeat()
+        playlistOrigin = nil
+        queue = []
+        shuffledQueue = []
+        playNextList = []
+        currentIndex = -1
+        source = .none
+        selectedCustomStream = nil
+        pendingCachedStream = nil
+        startPlaying(seed.preferringActiveOfficial(false))
+        ToastCenter.shared.show("相似风格漫游 · " + seed.name)
+    }
+
     func fmNext() {
         beginPlaybackIntent()
-        guard isFMMode else { return }
+        guard isRadioSession else { return }
         Task { await fmAdvance() }
     }
 
@@ -854,10 +1138,61 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    private func retryStyleAdvance(_ station: SimilarStyleRadio) {
+        station.retry?.cancel()
+        let intent = playbackIntent
+        let generation = resolveGeneration
+        let scope = offlineAccountScope
+        let delay = station.retryDelay
+        station.retryDelay = min(60, delay * 2)
+        if delay == 5 { ToastCenter.shared.show("正在重新寻找可播放的相似歌曲") }
+        station.retry = Task { @MainActor [weak self, weak station] in
+            do { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+            catch { return }
+            guard let self, let station, self.styleRadio === station,
+                  self.isCurrentPlaybackIntent(intent), self.resolveGeneration == generation,
+                  self.offlineAccountScope == scope, !self.usesOfflineQueue else { return }
+            station.retry = nil
+            self.consecutiveFailures = 0
+            await self.fmAdvance()
+        }
+    }
+
+    private func prepareStyleBatch(continuing: Bool = false) {
+        guard let station = styleRadio, station.loading == nil,
+              fmUpcoming.count < (continuing ? 30 : 10), !usesOfflineQueue else { return }
+        let scope = offlineAccountScope
+        station.loading = Task { @MainActor [weak self] in
+            var added = false
+            defer {
+                station.loading = nil
+                if added, let self, self.styleRadio === station, !Task.isCancelled {
+                    self.prepareStyleBatch(continuing: true)
+                }
+            }
+            do {
+                let batch = try await station.nextBatch(pending: self?.fmUpcoming.count ?? 0)
+                #if os(iOS)
+                await station.refineLocal(batch, scope: scope)
+                #endif
+                guard let self, self.styleRadio === station, self.offlineAccountScope == scope,
+                      !Task.isCancelled else { return }
+                let previous = self.fmUpcoming.count
+                self.fmUpcoming += batch.filter {
+                    $0.id != self.currentTrack?.id && !self.fmRejected.contains($0.id) && station.eligible($0)
+                }
+                added = self.fmUpcoming.count > previous
+            } catch {
+                // The pending advance can still use a previously played track.
+                return
+            }
+        }
+    }
+
     private func fetchNextFMTracks(for request: UUID, platform: MusicPlatform) async -> [Track] {
         if let scene = activeQishuiScene {
             let state = qishuiFeedState ?? QishuiMusicAPI.shared.feedState(.scene(scene))
-            let played = qishuiPlayed
+            let played = DurationReporter.shared.isEnabled(for: .qishui) ? qishuiPlayed : []
             do {
                 let page = try await ProviderPlatformOverride.runHome(as: .qishui) {
                     try await QishuiMusicAPI.shared.feedPage(state, played: played)
@@ -873,8 +1208,33 @@ final class PlayerService: ObservableObject {
         return (try? await RecommendationSongLists.load(platform, roaming: true).tracks) ?? []
     }
 
+    private func refillPersonalRadio(request: UUID, isCurrent: () -> Bool) async {
+        var fallback: [Track] = []
+        for attempt in 0..<3 {
+            guard isCurrent() else { return }
+            let tracks = await fetchNextFMTracks(for: request, platform: radioPlatform ?? AccountStore.shared.activePlatform)
+            guard isCurrent() else { return }
+            var seen = Set<Int>()
+            let available = tracks.filter { $0.id != currentTrack?.id && !fmRejected.contains($0.id) && seen.insert($0.id).inserted }
+                .map { $0.preferringActiveOfficial(fmPrefersCurrentOfficial) }
+            if !available.isEmpty { fallback = available }
+            let fresh = available.filter { !fmRecent.contains($0.id) }
+            if !fresh.isEmpty {
+                fmUpcoming = Array(fresh.prefix(30))
+                break
+            }
+            // A finite or stale Qishui feed must begin a new session, not end playback.
+            if activeQishuiScene != nil { qishuiFeedState = nil }
+            if attempt < 2, available.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
+            if !available.isEmpty, activeQishuiScene == nil { break }
+        }
+        if fmUpcoming.isEmpty { fmUpcoming = Array(fallback.prefix(30)) }
+    }
+
     private func fmAdvance() async {
-        guard isFMMode, fmRequestID == nil else { return }
+        guard isRadioSession, fmRequestID == nil else { return }
+        styleRadio?.retry?.cancel()
+        styleRadio?.retry = nil
         if usesOfflineQueue {
             if stationPlaceholder != nil { stationPlaceholder = nil }
             isBuffering = false
@@ -888,36 +1248,33 @@ final class PlayerService: ObservableObject {
         defer { if fmRequestID == request { finishStationRequest() } }
 
         func isCurrent() -> Bool {
-            fmRequestID == request && isFMMode && scope == offlineAccountScope
+            fmRequestID == request && isRadioSession && scope == offlineAccountScope
                 && generation == resolveGeneration && !Task.isCancelled
         }
-        if !fmPlayingInsertion, activeQishuiScene != nil, let played = QishuiPlayedMedia(track: currentTrack, position: progress) {
+        if DurationReporter.shared.isEnabled(for: .qishui), !fmPlayingInsertion, activeQishuiScene != nil, let played = QishuiPlayedMedia(track: currentTrack, position: progress) {
             qishuiPlayed.append(played)
             if qishuiPlayed.count > 24 { qishuiPlayed.removeFirst() }
+        }
+        if let station = styleRadio {
+            fmUpcoming.removeAll { !station.eligible($0) }
         }
         if playNextList.isEmpty && fmUpcoming.isEmpty {
             isBuffering = true
             beginBackgroundTransitionTask()
-            var fallback: [Track] = []
-            for attempt in 0..<3 {
-                guard isCurrent() else { return }
-                let tracks = await fetchNextFMTracks(for: request, platform: radioPlatform ?? AccountStore.shared.activePlatform)
-                guard isCurrent() else { return }
-                var seen = Set<Int>()
-                let available = tracks.filter { $0.id != currentTrack?.id && !fmRejected.contains($0.id) && seen.insert($0.id).inserted }
-                    .map { $0.preferringActiveOfficial(fmPrefersCurrentOfficial) }
-                if !available.isEmpty { fallback = available }
-                let fresh = available.filter { !fmRecent.contains($0.id) }
-                if !fresh.isEmpty {
-                    fmUpcoming = Array(fresh.prefix(30))
-                    break
+            if let station = styleRadio {
+                var excluded = fmRejected
+                if let id = currentTrack?.id { excluded.insert(id) }
+                if let replay = station.replay(excluding: excluded) {
+                    // startPlaying will refill asynchronously while the reserve plays.
+                    fmUpcoming.append(replay)
+                } else {
+                    prepareStyleBatch()
+                    await station.loading?.value
+                    guard isCurrent(), styleRadio === station else { return }
                 }
-                // A finite or stale Qishui feed must begin a new session, not end playback.
-                if activeQishuiScene != nil { qishuiFeedState = nil }
-                if attempt < 2, available.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
-                if !available.isEmpty, activeQishuiScene == nil { break }
+            } else {
+                await refillPersonalRadio(request: request, isCurrent: isCurrent)
             }
-            if fmUpcoming.isEmpty { fmUpcoming = Array(fallback.prefix(30)) }
         }
         guard isCurrent() else { return }
         // 等待电台补歌时也可能有新的插队请求。
@@ -931,7 +1288,8 @@ final class PlayerService: ObservableObject {
             isBuffering = false
             endBackgroundTransitionTask()
             if engine.currentItem == nil || progress >= duration { isPlaying = false }
-            ToastCenter.shared.show(String(localized: "暂未取得下一首，请点击下一首重试"))
+            if let station = styleRadio { retryStyleAdvance(station) }
+            else { ToastCenter.shared.show(String(localized: "暂未取得下一首，请点击下一首重试")) }
             return
         }
         fmPlayingInsertion = false
@@ -950,11 +1308,11 @@ final class PlayerService: ObservableObject {
             advanceOffline()
             return
         }
-        if isFMMode {
+        if isRadioSession {
             let intent = playbackIntent
             beginBackgroundTransitionTask()
             Task {
-                guard isCurrentPlaybackIntent(intent), isFMMode else { return }
+                guard isCurrentPlaybackIntent(intent), isRadioSession else { return }
                 await fmAdvance()
             }
             return
@@ -1003,9 +1361,13 @@ final class PlayerService: ObservableObject {
 
         guard isPlaying else { return }
 
-        if repeatMode == .one, !isFMMode {
+        if repeatsCurrentPass, !isRadioSession {
+            if repeatPassesLeft > 1 { repeatPassesLeft -= 1 }
             scrobbled = false
             isPlaying = true
+            fadeTask?.cancel()
+            isFadingOut = false
+            applyOutputVolume(volume)
             seek(to: 0)
             if let flacPlayer {
                 flacPlayer.play()
@@ -1014,6 +1376,7 @@ final class PlayerService: ObservableObject {
             }
             return
         }
+        finishCountedRepeat()
         advanceToNext(userInitiated: false)
     }
 
@@ -1078,8 +1441,11 @@ final class PlayerService: ObservableObject {
         guard isPlaying, let track = currentTrack else { return }
         let hasActiveOutput = (engine.currentItem != nil && engine.timeControlStatus != .paused) || flacPlayer != nil
         guard isSwitchingTrack || !hasActiveOutput else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
+        ensureAudioSessionActive()
+        matchCurrentUSBRate()
         if engine.currentItem != nil && engine.timeControlStatus == .paused {
+            engine.isMuted = false
+            if !isFadingOut { applyOutputVolume(volume) }
             engine.play()
         } else if engine.currentItem == nil && flacPlayer == nil {
             startPlaying(track, resumeAt: progress)
@@ -1120,7 +1486,9 @@ final class PlayerService: ObservableObject {
         #else
         let isPromotedMix = false
         #endif
+        if isPromotedMix || currentTrack?.id != track.id { finishCountedRepeat() }
         ExtraPlatformRouter.shared.restore(track)
+        prepareStyleBatch()
         cachedStreamInUse = false
         // 只保留属于这一首的缓存地址（续播时由 autoResumeOnLaunchIfNeeded 预先放进来）。
         if let pending = pendingCachedStream, pending.trackID != track.id { pendingCachedStream = nil }
@@ -1130,6 +1498,8 @@ final class PlayerService: ObservableObject {
         }
         // Keep the old audio until replacement, but ignore all late item events.
         stopObservingItem()
+        fadeTask?.cancel()
+        isFadingOut = false
         directCustomStream = nil
         forceCustomDownloadOnce = false
         if !isPromotedMix {
@@ -1158,7 +1528,7 @@ final class PlayerService: ObservableObject {
         customSourcePlatform = nil
         isTrial = false
         lyrics = nil
-        chorusSegments = []
+        catalogueChorus = []
         scrobbled = false
         isPlaying = true
         isSwitchingTrack = !isPromotedMix
@@ -1275,13 +1645,13 @@ final class PlayerService: ObservableObject {
         selectedCustomStream = nil
         if skipsLocalCopies, let localLease { try? await OfflineStore.shared.release(localLease) }
         if !skipsLocalCopies {
-            // 本地文件大于一切：当前所选音质本机已经有了（跨账号、跨平台都算），直接播它。
+            let preferLocal = SettingsManager.shared.preferLocal
             var lease = localLease == nil
-                ? await LocalCopyFinder.lease(for: track, quality: preferred, accountScope: accountScope)
+                ? await LocalCopyFinder.lease(for: track, quality: preferLocal ? nil : preferred, accountScope: accountScope)
                 : nil
             if lease == nil {
                 lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease,
-                                                  preferredQuality: preferred, anyQuality: usesOfflineQueue)
+                                                  preferredQuality: preferred, anyQuality: usesOfflineQueue || preferLocal)
             }
             if let lease {
                 await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
@@ -1992,9 +2362,12 @@ final class PlayerService: ObservableObject {
 
         do {
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            ensureAudioSessionActive()
             #endif
             let player = FLACFilePlayer()
+            #if os(iOS)
+            bindPlayingFormat(player)
+            #endif
             player.onEnded = { [weak self] in self?.handleItemEnded() }
             player.onReadyToPlay = { [weak self] in
                 guard let self, self.resolveGeneration == generation else { return }
@@ -2007,6 +2380,24 @@ final class PlayerService: ObservableObject {
             flacPlayer = player
 
             let actualDuration = player.duration > 0 ? player.duration : (durationSeconds ?? 0)
+            if (isCustomSource || playingAlternateSource || customSourcePlatform != nil),
+               !isTrial, offlineLease == nil, player.duration > 0,
+               AudioQualityCheck.isDurationMismatch(actual: player.duration, expected: track.duration) {
+                Self.resolveLog.warning("Rejecting alternate FLAC due to duration mismatch: actual=\(player.duration, privacy: .public)s expected=\(track.duration, privacy: .public)s")
+                stopFLAC()
+                directCustomStream = nil
+                if itemRetryGeneration != generation {
+                    itemRetryGeneration = generation
+                    playingAlternateSource = false
+                    Task {
+                        if await loadAlternateSource(for: track, generation: generation, resumeAt: resumeAt) { return }
+                        if generation == resolveGeneration { handleUnplayable(track) }
+                    }
+                } else {
+                    handleUnplayable(track)
+                }
+                return
+            }
             if actualDuration > 0 {
                 duration = actualDuration
                 self.systemSession?.updateMetadata(for: track, duration: actualDuration)
@@ -2053,9 +2444,12 @@ final class PlayerService: ObservableObject {
         replacePlaybackLeases()
 
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        ensureAudioSessionActive()
         #endif
         let player = FLACFilePlayer()
+        #if os(iOS)
+        bindPlayingFormat(player)
+        #endif
         player.onEnded = { [weak self] in self?.handleItemEnded() }
         player.onReadyToPlay = { [weak self] in
             guard let self, self.resolveGeneration == generation else { return }
@@ -2122,6 +2516,9 @@ final class PlayerService: ObservableObject {
                     let remaining = self.duration - seconds
                     self.fadeOutIfNeeded(remaining: remaining)
                 }
+                if seconds > 0, let station = self.styleRadio, !self.fmPlayingInsertion, let track = self.currentTrack {
+                    station.didPlay(track)
+                }
                 self.updateLyricsCursor(at: seconds)
                 if abs(seconds - self.progress) > 0.45 {
                     self.progress = seconds
@@ -2147,6 +2544,7 @@ final class PlayerService: ObservableObject {
     private func handleUnplayable(_ track: Track) {
         isSwitchingTrack = false
         consecutiveFailures += 1
+        if !fmPlayingInsertion { styleRadio?.unavailable(track.id) }
         let reason = (track.noCopyright && lastResolveFailure == nil ? TrackPlayability.noCopyright.reason : lastResolveFailure)
             ?? track.playability(privilege: nil,
                                  isLoggedIn: AccountStore.shared.isLoggedIn,
@@ -2167,6 +2565,7 @@ final class PlayerService: ObservableObject {
         } else {
             isPlaying = false
             endBackgroundTransitionTask()
+            if let station = styleRadio { retryStyleAdvance(station) }
         }
     }
 
@@ -2238,7 +2637,7 @@ final class PlayerService: ObservableObject {
         // after playback starts is silently ignored. The one tap now drives both
         // the spectrum and iOS equalizer, so local/cache/offline assets take the
         // same path as remote streams. Unsupported sources still play untouched.
-        let assetTrack = await loadAudioTrack(from: asset, timeout: 2)
+        let (assetTrack, sourceRate) = await loadAudioTrack(from: asset, timeout: 2)
         guard generation == resolveGeneration,
               resourceLoader.map({ pendingAudioResourceLoader === $0 }) ?? true else {
             resourceLoader?.cancel()
@@ -2270,6 +2669,7 @@ final class PlayerService: ObservableObject {
         stopFLAC()
         stopObservingItem()
         #if os(iOS)
+        itemSampleRate = sourceRate
         mixAnalysisURL = remoteURL ?? asset.url
         #endif
         let item = AVPlayerItem(asset: asset)
@@ -2300,8 +2700,11 @@ final class PlayerService: ObservableObject {
         pairSeeking = false
         if isPlaying && !awaitingPair {
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            ensureAudioSessionActive()
+            matchCurrentUSBRate()
             #endif
+            engine.isMuted = false
+            if engine.volume < 0.01 && volume > 0 { engine.volume = volume }
             engine.play()
             scrobbleStartIfNeeded()
         } else {
@@ -2321,6 +2724,11 @@ final class PlayerService: ObservableObject {
     }
 
     private func stopObservingItem() {
+        #if os(iOS)
+        rateProbe?.cancel()
+        rateProbe = nil
+        itemSampleRate = nil
+        #endif
         itemObservations.removeAll()
         cancelStallCheck()
         isBuffering = false
@@ -2336,8 +2744,22 @@ final class PlayerService: ObservableObject {
         }
         item.publisher(for: \.status, options: [.initial, .new])
             .receive(on: DispatchQueue.main)
-            .sink { [weak item] status in
-                if status == .failed { fail(item?.error) }
+            .sink { [weak self, weak item] status in
+                if status == .failed {
+                    fail(item?.error)
+                    return
+                }
+                guard status == .readyToPlay, let self, let item,
+                      self.engine.currentItem === item,
+                      self.resolveGeneration == generation,
+                      (self.playingAlternateSource || self.customSourcePlatform != nil || self.playbackStream?.isCustomSource == true),
+                      !self.isTrial, !self.playingOffline else { return }
+                let actual = item.duration.seconds
+                if AudioQualityCheck.isDurationMismatch(actual: actual, expected: track.duration) {
+                    Self.resolveLog.warning("Rejecting alternate stream due to duration mismatch: actual=\(actual, privacy: .public)s expected=\(track.duration, privacy: .public)s")
+                    self.directCustomStream = nil
+                    fail(URLError(.cannotDecodeContentData))
+                }
             }.store(in: &itemObservations)
 
         let center = NotificationCenter.default
@@ -2533,13 +2955,19 @@ final class PlayerService: ObservableObject {
 
     /// Resolves the asset's audio track, giving up after `timeout` so a slow or
     /// uncooperative source delays playback no longer than it would today.
-    private func loadAudioTrack(from asset: AVURLAsset, timeout: TimeInterval) async -> AVAssetTrack? {
+    private func loadAudioTrack(from asset: AVURLAsset, timeout: TimeInterval) async -> (AVAssetTrack?, Double?) {
         // A task group waits for loadTracks even after cancellation. Only the
-        // optional spectrum probe should time out, not the asset used for playback.
-        let (tracks, result) = AsyncStream<AVAssetTrack>.makeStream()
+        // optional track and format probe should time out, not playback itself.
+        let (tracks, result) = AsyncStream<(AVAssetTrack, Double?)>.makeStream()
+        var resolvedTrack: AVAssetTrack?
         let probe = Task {
             if let track = try? await asset.loadTracks(withMediaType: .audio).first {
-                result.yield(track)
+                resolvedTrack = track
+                var rate: Double?
+                #if os(iOS)
+                if Self.usbOutput != nil { rate = await Self.sourceRate(track) }
+                #endif
+                result.yield((track, rate))
             }
             result.finish()
         }
@@ -2549,7 +2977,8 @@ final class PlayerService: ObservableObject {
         }
         defer { probe.cancel(); timer.cancel() }
         var iterator = tracks.makeAsyncIterator()
-        return await iterator.next()
+        if let result = await iterator.next() { return result }
+        return (resolvedTrack, nil)
     }
 
     private func usesRadioLyrics(for track: Track) -> Bool {
@@ -2600,28 +3029,63 @@ final class PlayerService: ObservableObject {
     private func loadChorus(for track: Track, generation: Int) async {
         let segments = await ChorusService.shared.segments(for: track)
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
-        chorusSegments = segments
+        catalogueChorus = segments
+    }
+
+    private func applyLyrics(_ response: LyricResponse, for track: Track) {
+        let parsed = LyricsParser.parse(response)
+        if let station = styleRadio, !fmPlayingInsertion, let text = response.lrc?.lyric {
+            station.observeLyrics(text, id: track.id)
+        }
+        lyrics = parsed
+        let hint = [track.name, track.album.name, response.lrc?.lyric ?? ""].joined(separator: " ")
+        supplementReadings(parsed, trackID: track.id, hint: hint)
+    }
+
+    func requestJyutping() {
+        guard let lyrics, lyrics.canRequestJyutping, let id = currentTrack?.id else { return }
+        manualJyutpingTrack = id
+        supplementReadings(lyrics, trackID: id, hint: "")
+    }
+
+    private func supplementReadings(_ parsed: ParsedLyrics, trackID: Int, hint: String) {
+        readingTask?.cancel()
+        let forced = manualJyutpingTrack == trackID
+        let durationMS = currentTrack?.durationMS ?? 0
+        readingTask = Task { [weak self] in
+            let result = await LyricReadings.shared.supplement(parsed, hint: hint, forceYue: forced, durationMS: durationMS)
+            guard !Task.isCancelled, let self, self.currentTrack?.id == trackID,
+                  self.lyrics == parsed, result != parsed else { return }
+            self.lyrics = result
+        }
     }
 
     @discardableResult
     private func loadLyrics(for track: Track, generation: Int, forceReload: Bool = false) async -> Bool {
+        let requestID = UUID()
+        lyricRequestID = requestID
         isLoadingLyrics = true
         defer {
-            if generation == resolveGeneration {
+            if requestID == lyricRequestID, generation == resolveGeneration {
                 isLoadingLyrics = false
             }
         }
         let scope = offlineAccountScope
         let radio = usesRadioLyrics(for: track)
         let manualSource = lyricsSource(for: track)
-        if !forceReload && manualSource == .auto && (!radio || usesOfflineQueue), let scope,
+        var cachedQQ: LyricResponse?
+        if !forceReload && (manualSource == .auto || manualSource == .qq) && (!radio || usesOfflineQueue), let scope,
            let saved = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
            FallbackLyricsService.hasUsableLyrics(saved) {
-            guard generation == resolveGeneration else { return false }
-            lyrics = LyricsParser.parse(saved)
-            updateLyricsCursor(at: progress)
+            guard requestID == lyricRequestID, generation == resolveGeneration else { return false }
+            if let timing = saved.qqWordTiming, !timing.isEmpty { cachedQQ = saved }
+            if manualSource == .auto || saved.qqWordTiming != nil {
+                applyLyrics(saved, for: track)
+                updateLyricsCursor(at: progress)
+            }
         }
         guard !usesOfflineQueue else { return lyrics != nil }
+        var fromQQ = manualSource == .qq
         var response: LyricResponse?
         if manualSource != .auto {
             response = await FallbackLyricsService.resolve(for: track, source: manualSource)
@@ -2635,6 +3099,7 @@ final class PlayerService: ObservableObject {
                     }
                 case .qq:
                     if let meta = QQMusicAuth.shared.trackMeta(for: track.id) {
+                        fromQQ = true
                         response = await QQMusicAuth.shared.fetchLyrics(songmid: meta.mid)
                     }
                 case .kugou, .qishui, .bodian:
@@ -2643,6 +3108,7 @@ final class PlayerService: ObservableObject {
                     }
                 }
             } else if let qqMeta = QQMusicAuth.shared.trackMeta(for: track.id) {
+                fromQQ = true
                 response = await QQMusicAuth.shared.fetchLyrics(songmid: qqMeta.mid)
             } else if QQMusicAuth.shared.isActivePlatform {
                 response = nil
@@ -2652,30 +3118,50 @@ final class PlayerService: ObservableObject {
             // 官方暂无歌词时再自动配对；电台不改变单曲原有的手动来源设置，且仅绑定到该单曲。
             if !FallbackLyricsService.hasUsableLyrics(response) {
                 if let matched = await FallbackLyricsService.resolveWithSource(for: track) {
+                    fromQQ = matched.source == .qq
                     response = matched.response
                     let trackKey = FallbackLyricsService.storageKey(for: track)
                     let activeKey = currentTrack.flatMap(FallbackLyricsService.storageKey(for:))
-                    if !radio, generation == resolveGeneration, trackKey != nil, trackKey == activeKey {
+                    if !radio, requestID == lyricRequestID, generation == resolveGeneration, trackKey != nil, trackKey == activeKey {
                         FallbackLyricsService.setSource(matched.source, for: track)
                         lyricsSourceVersion &+= 1
                     }
                 }
             }
         }
-        guard generation == resolveGeneration else { return false }
-        guard let response, FallbackLyricsService.hasUsableLyrics(response) else {
+        guard requestID == lyricRequestID, generation == resolveGeneration else { return false }
+        guard var response, FallbackLyricsService.hasUsableLyrics(response) else {
             if forceReload {
                 lyrics = nil
                 updateLyricsCursor(at: progress)
             }
             return false
         }
-        lyrics = LyricsParser.parse(response)
+        if fromQQ && response.yrc == nil {
+            response.qqWordTiming = cachedQQ?.lrc?.lyric == response.lrc?.lyric ? (cachedQQ?.qqWordTiming ?? "") : ""
+        }
+        applyLyrics(response, for: track)
         updateLyricsCursor(at: progress)
         saveLastLyricsSnapshot(trackID: track.id, scope: scope, response: response)
         // 歌词文本很小：听过就缓存，不依赖「歌曲缓存」开关或是否已下载。
         if let scope {
             await OfflineMetadataStore.shared.keepPlaybackData(track: track, lyrics: response, scope: scope)
+        }
+        // Never delay a successful QQ source switch while looking for word timings.
+        if response.qqWordTiming == "", requestID == lyricRequestID, generation == resolveGeneration {
+            Task { [weak self, response] in
+                guard let timing = await FallbackLyricsService.wordTimingForQQ(track), !timing.isEmpty,
+                      let self, requestID == self.lyricRequestID, generation == self.resolveGeneration,
+                      self.currentTrack?.id == track.id, self.offlineAccountScope == scope else { return }
+                var timed = response
+                timed.qqWordTiming = timing
+                self.applyLyrics(timed, for: track)
+                self.updateLyricsCursor(at: self.progress)
+                self.saveLastLyricsSnapshot(trackID: track.id, scope: scope, response: timed)
+                if let scope {
+                    await OfflineMetadataStore.shared.keepPlaybackData(track: track, lyrics: timed, scope: scope)
+                }
+            }
         }
         return true
     }
@@ -2699,9 +3185,9 @@ final class PlayerService: ObservableObject {
     private var offlineAccountScope: String? { AccountStore.shared.offlineScope }
     private var usesOfflineQueue: Bool { networkState.isKnown && !networkState.connected }
 
-    private func nextCandidates() -> [PlaybackQueueCandidate] {
+    private func nextCandidates(limit: Int = .max) -> [PlaybackQueueCandidate] {
         PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
-                               fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all)
+                               fm: fmUpcoming, isFM: isRadioSession, repeatAll: wrapsQueue, limit: limit)
     }
 
     /// Everything the prefetch window depends on. `@Published` fires before
@@ -2712,6 +3198,8 @@ final class PlayerService: ObservableObject {
             $shuffleEnabled.map { _ in }.eraseToAnyPublisher(), $playNextList.map { _ in }.eraseToAnyPublisher(),
             $currentIndex.map { _ in }.eraseToAnyPublisher(), $currentTrack.map { _ in }.eraseToAnyPublisher(),
             $fmUpcoming.map { _ in }.eraseToAnyPublisher(), $isFMMode.map { _ in }.eraseToAnyPublisher(),
+            $styleRadio.map { _ in }.eraseToAnyPublisher(),
+            $repeatPassesLeft.map { _ in }.eraseToAnyPublisher(),
             $repeatMode.map { _ in }.eraseToAnyPublisher(), $isPlaying.map { _ in }.eraseToAnyPublisher(),
             $isBuffering.map { _ in }.eraseToAnyPublisher(),
         ]
@@ -2720,6 +3208,7 @@ final class PlayerService: ObservableObject {
             DownloadManager.shared.$jobs.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$enableAudioCache.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$audioQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$preferLocal.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$preloadCount.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$preloadWifiOnly.map { _ in }.eraseToAnyPublisher(),
             NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in }.eraseToAnyPublisher(),
@@ -2733,12 +3222,12 @@ final class PlayerService: ObservableObject {
     func prepareNextLockScreenCover() {
         guard #available(iOS 26.0, *), systemSession != nil else { return }
         guard SettingsManager.shared.lockScreenArtworkEnabled, isPlaying, currentTrack != nil,
-              repeatMode != .one || isFMMode, sleepTimer.state != .endOfCurrentTrack else {
+              !repeatsCurrentPass || isRadioSession, sleepTimer.state != .endOfCurrentTrack else {
             LockScreenArtworkStore.shared.prepareNext(nil)
             return
         }
         let next = PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex,
-            inserted: playNextList, fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all, limit: 1).first
+            inserted: playNextList, fm: fmUpcoming, isFM: isRadioSession, repeatAll: wrapsQueue, limit: 1).first
         let cover = next?.track.album.picUrl
         LockScreenArtworkStore.shared.prepareNext(cover?.isEmpty == false ? cover?.resizedImageURL(1024) : nil)
     }
@@ -2778,7 +3267,8 @@ final class PlayerService: ObservableObject {
         let pending = Set(DownloadManager.shared.pendingJobs.filter { $0.accountScope == scope }.map(\.track.id))
         queuePrefetcher.update(.init(scope: scope, currentTrackID: current.id, tracks: upcoming,
                                      quality: SettingsManager.shared.audioQuality.rawValue,
-                                     pendingDownloadTrackIDs: pending, maxTracks: preloadCount, allowMetered: !wifiOnly))
+                                     pendingDownloadTrackIDs: pending, maxTracks: preloadCount, allowMetered: !wifiOnly,
+                                     preferLocal: SettingsManager.shared.preferLocal))
         #else
         guard isPlaying, !isBuffering, SettingsManager.shared.enableAudioCache, let current = currentTrack,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
@@ -2796,17 +3286,16 @@ final class PlayerService: ObservableObject {
         #endif
     }
 
-    /// A downloaded copy of the track. Online it must match the chosen quality
-    /// or better; offline, any quality will do.
+    /// 普通在线播放只取同档下载，离线队列和本地优先允许其他档位。
     private func acquireOfflineLease(for track: Track, generation: Int, reusing lease: OfflinePlaybackLease? = nil,
                                      preferredQuality: AudioQuality? = nil, anyQuality: Bool = false) async -> OfflinePlaybackLease? {
         let scope = offlineAccountScope
         let targetQuality = preferredQuality ?? SettingsManager.shared.audioQuality
         var lease = lease
         if lease == nil, let scope {
-            // 同音质下绝对优先使用本地；用户切换其他音质时跟随切换，不再强行覆盖。
+            let ignoreQuality = anyQuality && SettingsManager.shared.preferLocal
             lease = try? await OfflineStore.shared.acquire(accountScope: scope, trackID: track.id,
-                preferredQuality: targetQuality.rawValue,
+                preferredQuality: ignoreQuality ? nil : targetQuality.rawValue,
                 allowLowerQuality: anyQuality,
                 sameLevelOnly: !anyQuality)
         }
@@ -2921,14 +3410,14 @@ final class PlayerService: ObservableObject {
             }
             // The queue may have been edited while the scan ran.
             guard self.stillHolds(selected.candidate),
-                  !self.isFMMode || self.playNextList.map(\.id) == pendingIDs else {
+                  !self.isRadioSession || self.playNextList.map(\.id) == pendingIDs else {
                 if let lease = selected.lease { try? await OfflineStore.shared.release(lease) }
                 self.advanceOffline(initialSkipped: initialSkipped, excludingFailedCurrent: excludingFailedCurrent)
                 return
             }
             switch selected.candidate.origin {
             case .inserted(let index):
-                self.fmPlayingInsertion = self.isFMMode
+                self.fmPlayingInsertion = self.isRadioSession
                 self.playNextList.removeSubrange(0...index)
             case .queue(let index):
                 if !self.playNextList.isEmpty { self.playNextList.removeAll() }
@@ -2990,38 +3479,17 @@ final class PlayerService: ObservableObject {
     private func scrobbleStartIfNeeded() {
         guard let track = currentTrack, !startScrobbled else { return }
         startScrobbled = true
-        let trackID = track.id
         let sourceID = source.sourceID
-        let providerSong = track.platformSong
-        Task.detached {
-            switch providerSong?.source {
-            case .kugou:
-                if let songID = providerSong?.kugouMixSongID ?? providerSong?.kugouAlbumAudioId, !songID.isEmpty {
-                    try? await KugouMusicAPI.shared.uploadPlayHistory(songID: songID, playedAt: Date())
-                }
-            case .qishui:
-                if let tid = providerSong?.qishui?.trackID, !tid.isEmpty {
-                    try? await QishuiMusicAPI.shared.appendRecentPlay(trackID: tid)
-                }
-            case .bodian:
-                if let mid = providerSong?.bodian?.musicID, !mid.isEmpty {
-                    try? await BodianMusicAPI.shared.appendRecentPlay(musicID: mid)
-                }
-            case .qq:
-                break
-            case .netease, nil:
-                await MusicAPI.scrobbleStart(trackID: trackID, sourceID: sourceID)
-            }
-        }
+        DurationReporter.shared.onTrackRestarted(track, sourceID: sourceID, isPlaying: isPlaying)
+        Task { await DurationReporter.shared.reportRecentPlay(track, sourceID: sourceID) }
     }
 
     private func scrobbleIfNeeded(completed: Bool) {
         guard let track = currentTrack, !scrobbled, progress > 1 else { return }
         scrobbled = true
-        let seconds = completed ? Int(duration) : Int(progress)
         let sourceID = source.sourceID
-        Task.detached {
-            await MusicAPI.scrobbleFinish(trackID: track.id, sourceID: sourceID, seconds: seconds)
+        if completed {
+            DurationReporter.shared.onTrackCompleted(track, sourceID: sourceID)
         }
     }
 
@@ -3106,8 +3574,8 @@ final class PlayerService: ObservableObject {
         guard let currentTrack else { return nil }
         return PlaybackSession(accountID: playbackAccountID, queue: queue, orderedQueue: activeQueue,
                                currentIndex: currentIndex, currentTrack: currentTrack, playNext: playNextList,
-                               source: source, repeatMode: repeatMode.rawValue, shuffled: shuffleEnabled,
-                               automaticOrder: false, isFM: isFMMode, progress: progress)
+                               source: source, repeatMode: savedRepeatMode.rawValue, shuffled: shuffleEnabled,
+                               automaticOrder: false, isFM: isFMMode, progress: progress, styleSeed: styleRadio?.seed)
     }
 
     func resume(_ session: PlaybackSession) throws {
@@ -3116,22 +3584,31 @@ final class PlayerService: ObservableObject {
         scrobbleIfNeeded(completed: false)
         pause()
         applyPlaybackSession(session)
-        startPlaying(session.currentTrack, resumeAt: session.progress)
+        startPlaying(currentTrack ?? session.currentTrack, resumeAt: session.progress)
     }
 
     private func applyPlaybackSession(_ session: PlaybackSession) {
         // Preserve the Mac queue order independently of the mobile transition setting.
+        finishCountedRepeat()
+        playlistOrigin = nil
         queue = session.automaticOrder ? session.orderedQueue : session.queue
         shuffledQueue = session.shuffled ? session.orderedQueue : []
         shuffleEnabled = session.shuffled
         currentIndex = session.currentIndex
-        currentTrack = session.currentTrack
+        currentTrack = session.styleSeed != nil ? session.currentTrack.preferringActiveOfficial(false) : session.currentTrack
         playbackAccountID = session.accountID
         playNextList = session.playNext
         source = session.source
         repeatMode = !session.shuffled && session.repeatMode == RepeatMode.one.rawValue ? .one : .all
         fmPlayingInsertion = false
-        isFMMode = session.isFM
+        styleRadio = session.styleSeed.map { SimilarStyleRadio(seed: $0) }
+        if styleRadio != nil {
+            activeQishuiScene = nil
+            radioPlatform = .netease
+            fmRejected = []
+            fmRecent = []
+        }
+        isFMMode = styleRadio == nil && session.isFM
         finishStationRequest()
         fmUpcoming = []
         progress = session.progress
@@ -3159,6 +3636,8 @@ final class PlayerService: ObservableObject {
         engine.replaceCurrentItem(with: nil)
         releaseCurrentPlaybackResources()
 
+        finishCountedRepeat()
+        playlistOrigin = nil
         queue = []
         shuffledQueue = []
         playNextList = []
@@ -3176,6 +3655,7 @@ final class PlayerService: ObservableObject {
         customSourcePlatform = nil
         isTrial = false
         isFMMode = false
+        styleRadio = nil
         activeQishuiScene = nil
         qishuiFeedState = nil
         fmUpcoming = []
@@ -3194,7 +3674,7 @@ final class PlayerService: ObservableObject {
         // 暂停会立刻落盘一次（isPlaying 已经是 false），终止则停在最后一次
         // 定时落盘上（当时还在放）。冷启动的自动续播只看这一个 Bool。
         resumeFlag = isPlaying
-        let state = PlaybackState(session: playbackSession, recentContexts: recentContexts)
+        let state = PlaybackState(session: playbackSession, recentContexts: recentContexts, repeatPassesLeft: repeatPassesLeft)
         PlaybackStateStorage.save(state, to: self.stateFileURL)
     }
 
@@ -3232,6 +3712,10 @@ final class PlayerService: ObservableObject {
             do {
                 try session.validate()
                 applyPlaybackSession(session)
+                if let passes = state.repeatPassesLeft, passes > 0, !session.isFM, !session.shuffled {
+                    repeatPassesLeft = passes
+                    repeatMode = .one
+                }
                 self.systemSession?.updateMetadata(for: session.currentTrack, duration: duration)
                 // 冷启动同步恢复上次那首的歌词缓存，底栏首帧即可显示歌词，同时后台刷新。
                 restoreCachedLyricsSynchronously(for: session.currentTrack)
@@ -3245,6 +3729,7 @@ final class PlayerService: ObservableObject {
             return
         }
         guard let legacy = state.legacy, !legacy.queue.isEmpty else { return }
+        playlistOrigin = nil
         queue = legacy.queue
         shuffleEnabled = legacy.shuffle
         if shuffleEnabled {
@@ -3287,7 +3772,7 @@ final class PlayerService: ObservableObject {
         if let savedScope = snap.scope, let currentScope = offlineAccountScope, savedScope != currentScope {
             return
         }
-        lyrics = LyricsParser.parse(snap.response)
+        applyLyrics(snap.response, for: track)
         updateLyricsCursor(at: progress)
     }
 
@@ -3347,6 +3832,7 @@ private extension PlayerService {
         let skipped: PlaybackQueueCandidate?
         let mode = PlaybackSources.shared.mode
         let preferred = SettingsManager.shared.audioQuality
+        let preferLocal = SettingsManager.shared.preferLocal
         let player = AVPlayer()
         var flac: FLACFilePlayer?
         var flacFailed = false
@@ -3359,6 +3845,7 @@ private extension PlayerService {
         var borrowed: String?
         var url: URL?
         var audioTrack: AVAssetTrack?
+        var sampleRate: Double?
         var preparedSpectrum: AudioSpectrum.PreparedMix?
         var plan: AutoMixTransitionPlan?
         var ready = false
@@ -3390,18 +3877,20 @@ private extension PlayerService {
     }
 
     var preloadCandidates: [PlaybackQueueCandidate] {
-        guard !isSwitchingTrack, !isTrial, isFMMode || repeatMode != .one,
+        guard !isSwitchingTrack, !isTrial, isRadioSession || !repeatsCurrentPass,
               sleepTimer.state != .endOfCurrentTrack else { return [] }
         return PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
-            fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all, limit: 2)
+            fm: fmUpcoming, isFM: isRadioSession, repeatAll: wrapsQueue, limit: 2)
     }
 
     func validMix(_ deck: MixDeck) -> Bool {
+        if case .fm = deck.candidate.origin, let station = styleRadio, !station.eligible(deck.candidate.track) { return false }
         let candidates = preloadCandidates
         let matches = deck.skipped == nil ? candidates.first == deck.candidate
             : candidates.first == deck.skipped && candidates.dropFirst().first == deck.candidate
         return matches && incomingMix === deck && deck.generation == resolveGeneration && deck.scope == offlineAccountScope
             && deck.mode == PlaybackSources.shared.mode && deck.preferred == SettingsManager.shared.audioQuality
+            && deck.preferLocal == SettingsManager.shared.preferLocal
             && deck.config == AutoMixConfiguration.user
     }
 
@@ -3455,8 +3944,15 @@ private extension PlayerService {
 
     func mixURL(_ deck: MixDeck) async -> URL? {
         let track = deck.candidate.track
-        if let lease = await acquireOfflineLease(for: track, generation: deck.generation,
-                                                 preferredQuality: deck.preferred, anyQuality: usesOfflineQueue) {
+        var local: OfflinePlaybackLease?
+        if deck.preferLocal {
+            local = await LocalCopyFinder.lease(for: track, quality: nil, accountScope: deck.scope)
+        }
+        if local == nil {
+            local = await acquireOfflineLease(for: track, generation: deck.generation,
+                                              preferredQuality: deck.preferred, anyQuality: usesOfflineQueue || deck.preferLocal)
+        }
+        if let lease = local {
             guard validMix(deck) else { try? await OfflineStore.shared.release(lease); return nil }
             deck.lease = lease
             deck.quality = lease.localQuality
@@ -3567,7 +4063,7 @@ private extension PlayerService {
             deck.url = url
             let asset = AVURLAsset(url: url)
             // 先解析音轨再挂载 audioMix，最后再 replaceCurrentItem，与正常播放路径一致，避免在活跃 item 上修改 audioMix 引起管线卡死。
-            deck.audioTrack = await loadAudioTrack(from: asset, timeout: 2)
+            (deck.audioTrack, deck.sampleRate) = await loadAudioTrack(from: asset, timeout: 2)
             guard validMix(deck) else { return }
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = max(20, (deck.config?.fixedDuration ?? 0) + 5)
@@ -3603,8 +4099,21 @@ private extension PlayerService {
               let result = try? await analyzer.analyzePair(
                 outgoing: .init(songID: current.id, source: .init(url: outgoing), duration: duration, isDownloaded: outgoing.isFileURL),
                 incoming: .init(songID: track.id, source: .init(url: analysisTarget), duration: length, isDownloaded: analysisTarget.isFileURL)),
-              validMix(deck), mixAutomation == nil,
-              let plan = AutoMixTransitionPlanner.makePlan(configuration: config, outgoingDuration: duration,
+              validMix(deck), mixAutomation == nil else { return }
+        if let station = styleRadio {
+            for (id, sample) in [(current.id, result.outgoing), (track.id, result.incoming)] {
+                let values = sample.normalizedEnergy
+                let energy = values.isEmpty ? 0 : Double(values.reduce(0, +)) / Double(values.count)
+                station.observeAudio(id: id, bpm: sample.confidence >= 0.42 ? sample.bpm : 0, energy: energy)
+            }
+            if case .fm = deck.candidate.origin, !station.eligible(track) {
+                cancelMix()
+                fmUpcoming.removeAll { $0.id == track.id }
+                prepareStyleBatch()
+                return
+            }
+        }
+        guard let plan = AutoMixTransitionPlanner.makePlan(configuration: config, outgoingDuration: duration,
                 incomingDuration: length, analysis: result), plan.outgoingStartTime > livePlaybackTime + 1 else { return }
         if plan.incomingStartTime > 0 {
             deck.ready = false
@@ -3683,7 +4192,7 @@ private extension PlayerService {
         if let skipped = deck.skipped, case .inserted = skipped.origin,
            case .queue = deck.candidate.origin { playNextList.removeFirst() }
         switch deck.candidate.origin {
-        case .inserted(let n): playNextList.removeFirst(n + 1); fmPlayingInsertion = isFMMode
+        case .inserted(let n): playNextList.removeFirst(n + 1); fmPlayingInsertion = isRadioSession
         case .queue(let n): currentIndex = n
         case .fm(let n):
             fmPlayingInsertion = false
@@ -3782,6 +4291,8 @@ private extension PlayerService {
                 }
             }
             flacPlayer = incomingFLAC
+            bindPlayingFormat(incomingFLAC)
+            matchCurrentUSBRate()
             incomingFLAC.attachSpectrumFlow()
             incomingFLAC.setVolume(volume)
             if !incomingFLAC.isPlaying { incomingFLAC.play() }
@@ -3793,6 +4304,8 @@ private extension PlayerService {
         } else {
             deck.player.cancelPendingPrerolls()
             engine = deck.player
+            itemSampleRate = deck.sampleRate
+            matchCurrentUSBRate()
             attachPlaybackClock()
             if let prepared = deck.preparedSpectrum {
                 AudioSpectrum.shared.activatePreparedMix(prepared)

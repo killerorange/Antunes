@@ -62,6 +62,9 @@ struct AppleMusicNowPlayingView: View {
 
     @AppStorage("player.artworkFlow") private var artworkFlow = true
     @AppStorage("player.appleMusicShowsLyrics") private var showsLyrics = false
+    @AppStorage("customGlass") private var customGlass = false
+    @Environment(\.editRepeatCount) private var editRepeatCount
+    @Environment(\.openLogin) private var openLogin
 
     private enum ContentPanel: Hashable {
         case lyrics
@@ -131,6 +134,7 @@ struct AppleMusicNowPlayingView: View {
             let isPortrait = geo.size.height >= geo.size.width
             ZStack {
                 backdrop(isPortrait: isPortrait)
+                    .background(ArtworkRotationObserver().allowsHitTesting(false))
                 if isPortrait {
                     portraitBody(size: geo.size)
                 } else {
@@ -139,6 +143,7 @@ struct AppleMusicNowPlayingView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .modifier(RepeatCountPresenter())
         .preferredColorScheme(legacyPlayerOverlay ? nil : .dark)
         .environment(\.playerBackdropInk, backdropInk)
         .environment(\.applePlayerSystemFont, true)
@@ -355,7 +360,7 @@ struct AppleMusicNowPlayingView: View {
             VStack(spacing: 0) {
                 if showsFullControls {
                     portraitControlLayer(offset: 180, showDelay: 0.025, hideDelay: 0.075) {
-                        NowPlayingScrubber(trackHeight: 7 * scale, appleMusicStyle: true)
+                        NowPlayingScrubber(trackHeight: 7 * scale)
                             .frame(height: progressHeight)
                             .overlay(alignment: .top) {
                                 if usesLyricsInterface {
@@ -588,7 +593,7 @@ struct AppleMusicNowPlayingView: View {
 
     private func transportControlsRow(height: CGFloat) -> some View {
         HStack(spacing: 0) {
-            if player.isFMMode {
+            if player.isFMMode || player.isStyleRadioMode {
                 if let track = player.currentTrack {
                     let liked = account.isLiked(track)
                     FavoriteAccountButton(track: track) {
@@ -728,6 +733,7 @@ struct AppleMusicNowPlayingView: View {
                     Label("单曲循环", systemImage: "repeat.1")
                 }
             }
+            RepeatCountButton()
         } label: {
             Image(systemName: currentPlayModeIcon)
                 .font(.system(size: 20, weight: .medium))
@@ -799,7 +805,37 @@ struct AppleMusicNowPlayingView: View {
 
     // MARK: - Helpers
 
+    @ViewBuilder
     private func trackMoreMenu(track: Track) -> some View {
+        if #unavailable(iOS 26.0), !customGlass {
+            IOSLegacyPlayerMoreMenuButton(config: .init(
+                track: track,
+                player: player,
+                account: account,
+                settings: settings,
+                artworkFlow: $artworkFlow,
+                showsBottomActions: false,
+                showsAirPlay: false,
+                showsPlaybackMode: true,
+                onComments: { commentsTrackSheet = track },
+                onLyricSize: { showLyricSize = true },
+                onBottomActions: nil,
+                onAddToPlaylist: { showAddToPlaylist = true },
+                onSoundEffects: { showSoundEffects = true },
+                onAirPlay: nil,
+                onEditRepeatCount: editRepeatCount,
+                onOpenLogin: openLogin,
+                symbolSize: 20,
+                symbolWeight: .semibold,
+                tintColor: .white
+            ))
+            .frame(width: 44, height: 44)
+        } else {
+            appleMusicSwiftUIMoreMenu(track: track)
+        }
+    }
+
+    private func appleMusicSwiftUIMoreMenu(track: Track) -> some View {
         PlayerMoreMenu(title: track.name) {
             SongCommentsMenuButton(track: track, showsIcons: true) {
                 commentsTrackSheet = track
@@ -842,11 +878,6 @@ struct AppleMusicNowPlayingView: View {
             TrackDownloadActions(track: track, showsIcons: true)
             Divider()
             Button {
-                player.addToPlayNext(track)
-            } label: {
-                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
-            }
-            Button {
                 showAddToPlaylist = true
             } label: {
                 Label("加入歌单…", systemImage: "music.note.list")
@@ -879,20 +910,11 @@ struct AppleMusicNowPlayingView: View {
                         Label("单曲循环", systemImage: "repeat.1")
                     }
                 }
+                RepeatCountButton()
             } label: {
                 Label(currentPlayModeTitle, systemImage: currentPlayModeIcon)
             }
-            TrackBlacklistMenu(track: track, showsIcons: true)
             SleepTimerMenu(player: player)
-            Divider()
-            Button {
-                Platform.copyToPasteboard(
-                    string: Upstream.songPageURL(id: track.id)?.absoluteString ?? ""
-                )
-                ToastCenter.shared.show(String(localized: "链接已复制"))
-            } label: {
-                Label("复制链接", systemImage: "link")
-            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.title3.weight(.semibold))
@@ -1125,11 +1147,13 @@ struct AppleMusicInlineQueueView: View {
                 Text("待播清单 · \(entries.count) 首")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.75))
+                QueuePlaylistButton().tint(.white)
                 Spacer()
                 Menu {
                     Button("随机播放") { player.applyPlaybackMode(.shuffle) }
                     Button("列表循环") { player.applyPlaybackMode(.loopAll) }
                     Button("单曲循环") { player.applyPlaybackMode(.loopOne) }
+                    RepeatCountButton()
                 } label: {
                     Label(modeTitle, systemImage: modeIcon)
                         .font(.subheadline.weight(.medium))
@@ -1138,7 +1162,7 @@ struct AppleMusicInlineQueueView: View {
                         .padding(.vertical, 5)
                         .background(.white.opacity(0.12), in: Capsule())
                 }
-                .disabled(player.isFMMode)
+                .disabled(player.isFMMode || player.isStyleRadioMode)
             }
             .padding(.top, 4)
 
@@ -1535,7 +1559,8 @@ private struct AppleMusicLyricsQuickToggles: View {
         player.lyrics?.lines.contains { $0.furigana != nil } == true
     }
 
-    private var hasPronunciation: Bool { hasRomaji || hasFurigana }
+    private var offerJyutping: Bool { player.lyrics?.canRequestJyutping == true }
+    private var hasPronunciation: Bool { hasRomaji || hasFurigana || offerJyutping }
 
     private var pronunciationEnabled: Bool {
         switch settings.lyricsAnnotation {
@@ -1596,7 +1621,8 @@ private struct AppleMusicLyricsQuickToggles: View {
             if isOn {
                 settings.lyricsAnnotation = .off
             } else {
-                settings.lyricsAnnotation = hasRomaji ? .romaji : .furigana
+                if offerJyutping { player.requestJyutping() }
+                settings.lyricsAnnotation = (hasRomaji || offerJyutping) ? .romaji : .furigana
             }
         } label: {
             Text("音")
@@ -1607,7 +1633,7 @@ private struct AppleMusicLyricsQuickToggles: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.pressable)
-        .accessibilityLabel(isOn ? "隐藏发音" : "显示发音")
+        .accessibilityLabel(isOn ? "隐藏发音" : (offerJyutping ? "显示粤拼" : "显示发音"))
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }

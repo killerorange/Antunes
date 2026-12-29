@@ -48,7 +48,6 @@ struct QQPlaylistDetailView: View {
     @State private var manualOrder: [Int] = []
     @State private var reorderSyncTask: Task<Void, Never>?
     @State private var preReorderTracks: [Track]?
-    @State private var addSelectionToPlaylist = false
     @State private var locateTrackID: Int?
     @State private var locateRequest = 0
 
@@ -68,6 +67,11 @@ struct QQPlaylistDetailView: View {
         if playlist.dirid > 0 { return playlist.dirid }
         if qqAuth.likedPlaylist?.id == playlist.id { return 201 }
         return qqAuth.createdPlaylists.first(where: { $0.id == playlist.id })?.dirid ?? 0
+    }
+
+    private var queueOrigin: QueuePlaylistOrigin {
+        QueuePlaylistOrigin(platform: MusicPlatform.qq.displayName, name: isLikedPlaylist ? "我喜欢的音乐" : playlist.name,
+            target: .qq(playlist, publicRead: publicRead, accountID: accountUinOverride, ownerName: ownerNameOverride))
     }
 
     private var isLikedPlaylist: Bool {
@@ -282,6 +286,7 @@ struct QQPlaylistDetailView: View {
         .navigationTitle("")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .playlistEdgeBackOnIOS16()
         .toolbarBackground(showsGradient ? .hidden : .automatic, for: .navigationBar)
         .progressiveTopBarInLandscape()
         #endif
@@ -345,6 +350,7 @@ struct QQPlaylistDetailView: View {
                 coverURL: URL(string: effectiveCoverURL),
                 style: gradientStyle,
                 portraitSquareCover: true,
+                pinsTools: isSelecting,
                 coverFlowItems: gradientStyle == .coverFlow ? orderedTracks.enumerated().map { index, track in
                     CoverFlowStripItem(id: String(track.id),
                                        coverURL: track.album.picUrl?.resizedImageURL(768),
@@ -353,7 +359,7 @@ struct QQPlaylistDetailView: View {
                 } : [],
                 coverFlowOpen: { index in
                     guard orderedTracks.indices.contains(index) else { return }
-                    player.play(tracks: orderedTracks, source: .none, startAt: orderedTracks[index])
+                    player.play(tracks: orderedTracks, source: .none, origin: queueOrigin, startAt: orderedTracks[index])
                 },
                 locateCurrent: {
                     filterText = ""
@@ -372,7 +378,7 @@ struct QQPlaylistDetailView: View {
                 editDescription: isOwnPlaylist ? { openEditor() } : nil,
                 isFavorite: isSubscribed,
                 canPlay: !tracks.isEmpty,
-                play: { player.play(tracks: orderedTracks, source: .none) },
+                play: { player.play(tracks: orderedTracks, source: .none, origin: queueOrigin) },
                 favorite: (!isOwnPlaylist && !playlist.isToplist) ? { toggleFavorite() } : nil,
                 shuffle: playShuffled,
                 search: {
@@ -427,8 +433,7 @@ struct QQPlaylistDetailView: View {
                         compactHero
                             .padding(.horizontal, 16)
                             .padding(.top, 12)
-                        compactActionBar
-                            .padding(.horizontal, 16)
+                        if !isSelecting { compactActionBar.padding(.horizontal, 16) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.bottom, Theme.Layout.playerChromeClearance)
@@ -450,6 +455,9 @@ struct QQPlaylistDetailView: View {
                             .padding(.top, 8)
                         PlayerClearanceSpacer()
                     }
+                }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if isSelecting { selectionBar.padding(.horizontal, 16).background(.regularMaterial) }
                 }
                 .scrollIndicators(.hidden)
                 .compatSymmetricTopEdgeEffect()
@@ -483,7 +491,7 @@ struct QQPlaylistDetailView: View {
             TrackListView(
                 tracks: displayed,
                 showRank: playlist.isToplist,
-                source: .none,
+                source: .none, origin: queueOrigin,
                 removableFromPlaylistID: isOwnPlaylist ? (Int(playlist.id) ?? (playlist.dirid > 0 ? playlist.dirid : nil)) : nil,
                 onRemoved: isOwnPlaylist ? { removed in
                     tracks.removeAll { $0.id == removed.id }
@@ -494,6 +502,13 @@ struct QQPlaylistDetailView: View {
                 layout: .stack,
                 queue: orderedTracks
             )
+            #if os(iOS)
+            .environment(\.editPlaylistTracks, {
+                guard !isSelecting else { return }
+                selectedIDs = []
+                isSelecting = true
+            })
+            #endif
             .environment(\.savedRemovals) { track in
                 guard canRemoveSavedTracks, let uin = accountUinOverride else { return [] }
                 return [SavedRemoval(platform: .qq, accountID: uin, accountName: ownerNameOverride ?? uin,
@@ -531,6 +546,7 @@ struct QQPlaylistDetailView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .background { if isSelecting { Rectangle().fill(.regularMaterial) } }
                 }
             }
             .id("playlistTop")
@@ -625,7 +641,7 @@ struct QQPlaylistDetailView: View {
                     }
                     #endif
                     Button {
-                        player.play(tracks: orderedTracks, source: .none)
+                        player.play(tracks: orderedTracks, source: .none, origin: queueOrigin)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "play.fill")
@@ -642,7 +658,7 @@ struct QQPlaylistDetailView: View {
                     }
                     .buttonStyle(.pressable)
                     .disabled(tracks.isEmpty)
-                    .dualPlaylistMenu { PlayerService.shared.play(tracks: orderedTracks, source: .none) }
+                    .dualPlaylistMenu { PlayerService.shared.play(tracks: orderedTracks, source: .none, origin: queueOrigin) }
 
                     #if os(iOS)
                     if isPlaylistActionVisible("shuffle") {
@@ -734,14 +750,14 @@ struct QQPlaylistDetailView: View {
     /// 随机播放整张歌单：从随机一首开始，队列保持随机顺序。
     #if os(iOS)
     private func playShuffled() {
-        player.playShuffled(tracks: orderedTracks, source: .none)
+        player.playShuffled(tracks: orderedTracks, source: .none, origin: queueOrigin)
     }
     #else
     private func shuffleButton() -> some View {
         Button {
             guard !orderedTracks.isEmpty else { return }
             if !player.shuffleEnabled { player.toggleShuffle() }
-            player.play(tracks: orderedTracks, source: .none, startAt: orderedTracks.randomElement())
+            player.play(tracks: orderedTracks, source: .none, origin: queueOrigin, startAt: orderedTracks.randomElement())
         } label: {
             Image(systemName: "shuffle")
                 .font(.system(size: 18, weight: .medium))
@@ -774,44 +790,10 @@ struct QQPlaylistDetailView: View {
         .accessibilityLabel(isSelecting ? "退出选择" : "选择歌曲")
     }
 
-    private func selectionAction(_ symbol: String, _ label: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 17))
-                .frame(width: 38, height: 38)
-                .background(.primary.opacity(0.06), in: Circle())
-                .opacity(enabled ? 1 : 0.35)
-        }
-        .buttonStyle(.pressable)
-        .disabled(!enabled)
-        .accessibilityLabel(label)
-    }
-
     private var selectionBar: some View {
-        HStack(spacing: 10) {
-            Text("已选 \(selectedIDs.count) 首")
-                .font(.system(size: 13, weight: .medium))
-                .lineLimit(1)
-            Spacer(minLength: 0)
-            selectionAction("checkmark.circle", "全选") { toggleSelectAll() }
-            selectionAction("arrow.down.circle", "下载所选", enabled: !selectedIDs.isEmpty) { downloadSelection() }
-            selectionAction("heart", "收藏所选", enabled: !selectedIDs.isEmpty) { likeSelection() }
-            selectionAction("text.badge.plus", "添加到歌单", enabled: !selectedIDs.isEmpty) {
-                addSelectionToPlaylist = true
-            }
-            Button("完成") {
-                withAnimation(AppAnimation.standard) {
-                    isSelecting = false
-                    selectedIDs = []
-                }
-            }
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(Theme.accent)
-        }
-        .padding(.vertical, 2)
-        .addToPlaylistPicker(isPresented: $addSelectionToPlaylist) {
-            AddToPlaylistSheet(tracks: selectedTrackList)
-        }
+        PlaylistSelectionBar(isSelecting: $isSelecting, selectedIDs: $selectedIDs,
+                             selectedTrackList: { selectedTrackList }, toggleSelectAll: toggleSelectAll,
+                             downloadSelection: downloadSelection, likeSelection: likeSelection)
     }
 
     private func toggleSelectAll() {

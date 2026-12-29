@@ -52,7 +52,7 @@ final class OfflineDownload {
      * 每个账号首次绑定后持久化，后续昵称变更保持目录名不变，避免同一账号分裂出多个文件夹。
      */
     static synchronized String folderName(Context context, String owner, MusicApi api, QQMusicAuth qq, ExtraPlatformAuth extra) {
-        if (owner == null || owner.isEmpty() || "guest".equals(owner)) return "未登录";
+        if (owner == null || owner.isEmpty() || "guest".equals(owner)) return "本地聚合";
         SharedPreferences prefs = context.getSharedPreferences(FOLDER_PREFS, Context.MODE_PRIVATE);
         String saved = prefs.getString(owner, null);
         if (saved != null && !saved.isEmpty()) return saved;
@@ -532,12 +532,12 @@ final class OfflineDownload {
     }
 
     /**
-     * 「本地文件大于一切」：同一首在本机任意账号、任意平台下过，只要档位正好是当前所选音质就直接用。
+     * 「本地文件大于一切」：同一首在本机任意账号、任意平台下过，开启本地优先时忽略档位，否则只取同档。
      * 跨平台不能按编号找（网易云与 QQ 的同一首歌 id 不同），所以按离线元数据里的歌名/歌手/时长认歌
      * （{@link PlaybackSources#sameSong}，与 iOS 同一套规则）。
      * preferredOwner 的目录先查，其余账号按目录名排序，同一档位有多份时选择稳定。
      */
-    static Entry anyAccountAnyPlatform(Context context, JSONObject track, String requestedQuality, String preferredOwner) {
+    static Entry anyAccountAnyPlatform(Context context, JSONObject track, String requestedQuality, String preferredOwner, boolean preferLocal) {
         // 云盘曲目没有可靠的平台编号，同名可能不是同一份录音，不参与借用。
         if (track.has("pc") || !track.optString("kugouCloudAudioId", "").isEmpty()) return null;
         File[] dirs = new File(context.getFilesDir(), "audio/accounts").listFiles(File::isDirectory);
@@ -553,7 +553,7 @@ final class OfflineDownload {
                 String key = record.getName().substring(0, record.getName().length() - 5);
                 Entry entry = read(context, dir, key, null);   // 指针与音频文件都校验过，坏记录自然跳过
                 if (entry == null || !PlaybackSources.sameSong(track, entry.metadata())) continue;
-                if (sameLevel(quality(context, entry), requestedQuality)) return entry;
+                if (preferLocal || sameLevel(quality(context, entry), requestedQuality)) return entry;
             }
         }
         return null;

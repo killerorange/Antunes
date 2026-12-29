@@ -45,11 +45,19 @@ private struct SettingsNavigation: View {
         _navigation = StateObject(wrappedValue: SettingsNavigationState(snapshot: savedPath.wrappedValue))
     }
 
+    private var resolvedRootTitleDisplayMode: NavigationBarItem.TitleDisplayMode {
+        if #unavailable(iOS 17.0), titleDisplayMode != .inline {
+            return .large
+        }
+        return titleDisplayMode
+    }
+
     var body: some View {
         NavigationStack(path: $navigation.path) {
             SettingsHome()
                 .navigationTitle("设置")
-                .navigationBarTitleDisplayMode(titleDisplayMode)
+                .navigationBarTitleDisplayMode(resolvedRootTitleDisplayMode)
+                .modifier(IOS16LargeTitleRootModifier(enabled: titleDisplayMode != .inline))
                 .toolbar {
                     if #available(iOS 26.0, *), customGlass {
                         ToolbarItem(placement: .topBarTrailing) {
@@ -66,28 +74,31 @@ private struct SettingsNavigation: View {
                     }
                 }
                 .navigationDestination(for: SettingsView.SettingsPage.self) { page in
-                    switch page {
-                    case .category(let category, let target):
-                        SettingsView(category: category, searchTarget: target)
-                            .navigationTitle(category.rawValue)
-                            .navigationBarTitleDisplayMode(.inline)
-                    case .storage:
-                        StorageSpaceView {
-                            dismiss()
-                            openDestination(.downloaded)
+                    Group {
+                        switch page {
+                        case .category(let category, let target):
+                            SettingsView(category: category, searchTarget: target)
+                                .navigationTitle(category.rawValue)
+                                .navigationBarTitleDisplayMode(.inline)
+                        case .storage:
+                            StorageSpaceView {
+                                dismiss()
+                                openDestination(.downloaded)
+                            }
+                            .background(SettingsScrollPosition(key: "settings.storage.scrollY"))
+                        case .autoMix:
+                            MobileMixSettings()
+                        case .bottomActions:
+                            PlayerBottomActionsSettingsView()
+                        case .soundEffects:
+                            SoundEffectsPage()
+                                .background(SettingsScrollPosition(key: "settings.SoundEffectsPage.scrollY"))
+                        case .about:
+                            AboutView()
+                                .background(SettingsScrollPosition(key: "settings.AboutView.scrollY"))
                         }
-                        .background(SettingsScrollPosition(key: "settings.storage.scrollY"))
-                    case .autoMix:
-                        MobileMixSettings()
-                    case .bottomActions:
-                        PlayerBottomActionsSettingsView()
-                    case .soundEffects:
-                        SoundEffectsPage()
-                            .background(SettingsScrollPosition(key: "settings.SoundEffectsPage.scrollY"))
-                    case .about:
-                        AboutView()
-                            .background(SettingsScrollPosition(key: "settings.AboutView.scrollY"))
                     }
+                    .modifier(IOS16SettingsSubpageNavBarModifier())
                 }
         }
         .onChange(of: navigation.path) { _ in
@@ -151,17 +162,21 @@ fileprivate enum SettingsCategory: String, CaseIterable, Codable {
             ("自定义音源", "脚本 导入")
         ]
         case .player: return [
-            ("动态封面", ""),
-            ("锁屏全屏封面", "锁屏封面"),
-            ("系统播放器歌词", "锁屏歌词 控制中心歌词"),
-            ("Apple Music播放器", "AppleMusic 播放器风格"),
-            ("副歌定位", "副歌 高潮 定位点 区域 进度条"),
-            ("底部常用功能管理", "底部按钮 液态按钮 扁平化"),
+            ("动态封面", "播放器页面"),
+            ("Apple Music播放器", "AppleMusic 播放器风格 播放器页面"),
+            ("副歌定位", "副歌 高潮 定位点 区域 进度条 播放器页面"),
+            ("底部常用功能管理", "底部按钮 液态按钮 扁平化 播放器页面"),
+            ("播放控制条进度条美化", "播放控制器进度条美化 播放控制器进度 迷你播放器进度 进度填充 播放控制条"),
+            ("播放控制条切歌按钮", "播放控制器切歌按钮 控制器切歌按钮 切歌按钮 上一首 下一首 播放控制条"),
+            ("播放控制条歌词", "迷你播放器歌词 控制条歌词 播放控制条"),
+            ("系统锁屏全屏封面", "锁屏全屏封面 锁屏封面 系统播放器"),
+            ("系统播放器歌词", "锁屏歌词 控制中心歌词 系统播放器"),
             ("竖屏歌单封面风格", "经典 渐变"),
             ("横屏歌单封面风格", "Cover Flow 流光")
         ]
         case .appearance: return [
             ("主题", "浅色 深色 跟随系统"),
+            ("主页风格", "列表主页 大图主页 我的页风格"),
             ("全局玻璃以及壁纸", "液态玻璃 我的页玻璃"),
             ("壁纸", "壁纸库 浅色壁纸 深色壁纸 自定义壁纸 图片 横屏壁纸 竖屏壁纸 壁纸用于其他板块页"),
             ("自建玻璃", "Anyu 磨砂强度 透明度"),
@@ -170,7 +185,7 @@ fileprivate enum SettingsCategory: String, CaseIterable, Codable {
             ("全局字体大小", "缩放")
         ]
         case .sections: return [
-            ("底栏风格", "板块管理 底栏管理 双播放器底栏 竖式底栏 Safari底栏 歌词底栏 仅板块底栏"),
+            ("底栏风格", "板块管理 底栏管理 双播放器底栏 竖式底栏 实体底栏 实体材质底栏 非悬浮底栏 Safari底栏 歌词底栏 仅板块底栏"),
             ("底栏图标粗细", ""),
             ("底栏文字", ""),
             ("底栏歌词对齐", ""),
@@ -183,9 +198,12 @@ fileprivate enum SettingsCategory: String, CaseIterable, Codable {
         case .general: return [
             ("触控反馈", "振动"),
             ("强制 120 帧", "高刷 120Hz 帧率 流畅"),
+            ("本地优先", "下载 离线文件 播放音质"),
+            ("听歌时长上报", "网易云 QQ 汽水 酷狗 官方 时长 同步 打卡"),
             ("提前预加载", "预加载 缓存 队列"),
             ("仅 Wi-Fi", "移动数据 流量 预加载 Wi-Fi"),
             ("点击搜索自动弹出键盘", "搜索 键盘 自动聚焦"),
+            ("播放时播放器页面屏幕常亮", "常亮 息屏 锁屏"),
             ("CarPlay", "车载 车机"),
             ("iCloud 同步", "数据同步 登录同步")
         ]
@@ -393,16 +411,18 @@ struct SettingsView: View {
     @AppStorage("bottomBarLyrics") private var bottomBarLyrics = true
     @AppStorage("safariTabBar") private var safariTabBar = false
     @AppStorage("verticalTabBar") private var verticalTabBar = false
+    @AppStorage("solidTabBar") private var solidTabBar = false
 
     #if os(iOS)
     @AppStorage("dualPlayerBar") private var dualPlayerBar = false
-    private enum BottomBarStyle: Hashable { case sections, lyrics, safari, vertical, dual }
+    private enum BottomBarStyle: Hashable { case sections, lyrics, safari, vertical, dual, solid }
 
     // Keep existing per-account choices and use the original keys for older clients.
     private var bottomBarStyle: Binding<BottomBarStyle> {
         Binding(get: {
             if dualPlayerBar { return .dual }
             if verticalTabBar { return .vertical }
+            if solidTabBar { return .solid }
             if #available(iOS 26.0, *), safariTabBar { return .safari }
             return bottomBarLyrics ? .lyrics : .sections
         }, set: { style in
@@ -411,6 +431,7 @@ struct SettingsView: View {
             if style == .dual { return }
             if style == .sections || style == .lyrics { bottomBarLyrics = style == .lyrics }
             verticalTabBar = style == .vertical
+            solidTabBar = style == .solid
             safariTabBar = style == .safari
         })
     }
@@ -419,6 +440,7 @@ struct SettingsView: View {
     @AppStorage("customGlass") private var customGlass = false
     #endif
     @AppStorage("libraryGlass") private var libraryGlassOn = false
+    @AppStorage("libraryLayoutStyle") private var libraryLayoutStyle = "list"
     @AppStorage("lyricBarAlignment") private var lyricBarAlignment = "center"
     @AppStorage("tabOrder") private var tabOrder = "home,explore,fm,search,library"
     @AppStorage("startTab") private var startTab = "library"
@@ -626,7 +648,7 @@ struct SettingsView: View {
     }
 
     private var matchesCustomSourcesSection: Bool { matchesSearch("自定义音源", "音源", "脚本", "导入") }
-    private var matchesHomeTabsGroup: Bool { matchesSearch("底栏管理", "底栏风格", "双播放器底栏", "仅板块底栏", "歌词底栏", "竖式底栏", "长按切换账号", "底栏歌词", "Safari底栏", "Safari", "原生底栏", "主页板块", "推荐", "精选", "探索", "漫游", "搜索", "我的", "底栏", "板块管理") }
+    private var matchesHomeTabsGroup: Bool { matchesSearch("底栏管理", "底栏风格", "双播放器底栏", "仅板块底栏", "歌词底栏", "竖式底栏", "非悬浮底栏", "实体材质底栏", "实体底栏", "长按切换账号", "底栏歌词", "Safari底栏", "Safari", "原生底栏", "主页板块", "推荐", "精选", "探索", "漫游", "搜索", "我的", "底栏", "板块管理") }
     private var matchesLibraryRowsGroup: Bool { matchesSearch("我的音乐板块", "我喜欢的音乐", "每日推荐", "最近播放", "我的收藏", "我的下载", "音乐云盘", "听歌排行", "板块管理") }
     private var matchesLibraryPlaylistsGroup: Bool { matchesSearch("主页歌单展示", "展示创建的歌单", "展示收藏的歌单", "我喜欢的音乐显示在创建的歌单", "展示其他已登录账号的歌单", "板块管理") }
     private var matchesRecommendedSectionsGroup: Bool { matchesSearch("推荐页板块", "推荐板块", "分组方式", "全屏分组", "不分组", "横屏分组", "网易云", "QQ音乐", "酷狗", "汽水", "波点", "板块管理") }
@@ -638,11 +660,14 @@ struct SettingsView: View {
 
     private var matchesPortraitCoverRow: Bool { matchesSearch("竖屏歌单封面风格", "经典歌单封面", "渐变封面柔和", "渐变封面压暗", "外观") }
     private var matchesLandscapeCoverRow: Bool { matchesSearch("横屏歌单封面风格", "Cover Flow", "渐变封面流光", "外观") }
-    private var matchesMotionCoverRow: Bool { matchesSearch("动态封面", "Apple Music 网页") }
-    private var matchesLockScreenArtworkRow: Bool { matchesSearch("锁屏全屏封面", "锁屏", "全屏静态封面", "锁屏封面") }
+    private var matchesMotionCoverRow: Bool { matchesSearch("动态封面", "Apple Music 网页", "播放器页面") }
+    private var matchesMiniPlayerProgressRow: Bool { matchesSearch("播放控制条进度条美化", "播放控制器进度条美化", "播放控制器进度", "迷你播放器进度", "进度填充", "播放条进度", "播放控制条", "播放器") }
+    private var matchesMiniPlayerTrackButtonsRow: Bool { matchesSearch("播放控制条切歌按钮", "播放控制器切歌按钮", "控制器切歌按钮", "切歌按钮", "上一首", "下一首", "播放控制条", "播放器") }
+    private var matchesMiniPlayerLyricsRow: Bool { matchesSearch("播放控制条歌词", "迷你播放器歌词", "控制条歌词", "歌词", "播放控制条", "播放器") }
+    private var matchesLockScreenArtworkRow: Bool { matchesSearch("系统锁屏全屏封面", "锁屏全屏封面", "锁屏", "全屏静态封面", "锁屏封面", "系统播放器") }
     private var matchesSystemPlayerLyricsRow: Bool {
         #if os(iOS)
-        matchesSearch("系统播放器歌词", "锁屏歌词", "控制中心歌词", "锁屏", "播放器")
+        matchesSearch("系统播放器歌词", "锁屏歌词", "控制中心歌词", "锁屏", "系统播放器", "播放器")
         #else
         false
         #endif
@@ -685,7 +710,7 @@ struct SettingsView: View {
     #endif
 
     private var matchesPlayerSection: Bool {
-        matchesSearch("播放器") || matchesMotionCoverRow || matchesLockScreenArtworkRow || matchesSystemPlayerLyricsRow || matchesAppleMusicPlayerRow || matchesChorusPositioningRow || matchesBottomActionsRow
+        matchesSearch("播放器") || matchesMotionCoverRow || matchesMiniPlayerProgressRow || matchesMiniPlayerTrackButtonsRow || matchesMiniPlayerLyricsRow || matchesLockScreenArtworkRow || matchesSystemPlayerLyricsRow || matchesAppleMusicPlayerRow || matchesChorusPositioningRow || matchesBottomActionsRow
     }
     private var matchesCustomGlassRow: Bool {
         #if os(iOS)
@@ -1447,6 +1472,7 @@ struct SettingsView: View {
                     }
                     Text("竖式底栏").tag(BottomBarStyle.vertical)
                     Text("双播放器底栏").tag(BottomBarStyle.dual)
+                    Text("实体底栏").tag(BottomBarStyle.solid)
                 }
                 .pickerStyle(.menu)
                 .moveDisabled(true)
@@ -1546,6 +1572,32 @@ struct SettingsView: View {
             .id("强制 120 帧")
             Toggle("点击搜索自动弹出键盘", isOn: $settings.searchAutoKeyboard)
                 .id("点击搜索自动弹出键盘")
+            Toggle("播放时播放器页面屏幕常亮", isOn: $settings.keepPlayerScreenOn)
+                .id("播放时播放器页面屏幕常亮")
+            Toggle(isOn: $settings.preferLocal) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("本地优先")
+                    Text("开启后优先播放已下载的歌曲，不受播放音质限制。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .id("本地优先")
+            Toggle(isOn: $settings.durationReportEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("听歌时长上报")
+                    Text("向所选平台同步听歌时长和最近播放。波点仅同步最近播放。关闭后保留本地记录。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .id("听歌时长上报")
+            if settings.durationReportEnabled {
+                Toggle("网易云音乐", isOn: $settings.durationReportNetease)
+                Toggle("QQ 音乐", isOn: $settings.durationReportQQ)
+                Toggle("汽水音乐", isOn: $settings.durationReportQishui)
+                Toggle("酷狗音乐", isOn: $settings.durationReportKugou)
+            }
             Stepper(value: $settings.preloadCount, in: SettingsManager.preloadCountRange) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("提前预加载：\(settings.preloadCount) 首")
@@ -1595,65 +1647,113 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var playerSection: some View {
-        Section("播放器") {
-            if matchesSearch("播放器") || matchesMotionCoverRow {
-            Toggle(isOn: $settings.motionCoverEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("动态封面")
-                    Text("用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .id("动态封面")
-            }
-            if matchesSearch("播放器") || matchesLockScreenArtworkRow {
-            Toggle(isOn: $settings.lockScreenArtworkEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("锁屏全屏封面")
-                    Text("在支持的锁定屏幕上显示全屏静态封面。视频由封面在本机生成并缓存，最多占用 100 MiB。实际展示由系统及辅助功能设置决定。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .id("锁屏全屏封面")
-            }
-            #if os(iOS)
-            if matchesSystemPlayerLyricsRow {
-                Toggle(isOn: $settings.systemPlayerLyricsEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("系统播放器歌词")
-                        Text("关闭后，锁屏和控制中心第一行显示歌名，第二行显示歌手。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+        let showPlayerPage = matchesSearch("播放器", "播放器页面") || matchesMotionCoverRow || matchesAppleMusicPlayerRow || matchesChorusPositioningRow || matchesBottomActionsRow
+        if showPlayerPage {
+            Section("播放器页面") {
+                if matchesSearch("播放器", "播放器页面") || matchesMotionCoverRow {
+                    Toggle(isOn: $settings.motionCoverEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("动态封面")
+                            Text("用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页与专辑页中显示")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .id("动态封面")
                 }
-                .id("系统播放器歌词")
-            }
-            #endif
-            if matchesSearch("播放器") || matchesAppleMusicPlayerRow {
-            Toggle(isOn: $settings.appleMusicPlayerEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Apple Music播放器")
-                    Text("开启后将播放页替换为 Apple Music 风格播放器，关闭则保留默认播放器")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if matchesSearch("播放器", "播放器页面") || matchesAppleMusicPlayerRow {
+                    Toggle(isOn: $settings.appleMusicPlayerEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Apple Music播放器")
+                            Text("开启后将播放页替换为 Apple Music 风格播放器，关闭则保留默认播放器")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .id("Apple Music播放器")
+                }
+                if matchesSearch("播放器", "播放器页面") || matchesChorusPositioningRow {
+                    Picker("副歌定位", selection: $settings.chorusDisplayMode) {
+                        ForEach(ChorusDisplayMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .id("副歌定位")
+                }
+                if matchesSearch("播放器", "播放器页面") || matchesBottomActionsRow {
+                    bottomActionsLink
+                        .accessibilityIdentifier("playerBottomActionsSettingsLink")
+                        .id("底部常用功能管理")
                 }
             }
-            .id("Apple Music播放器")
-            }
-            if matchesSearch("播放器") || matchesChorusPositioningRow {
-            Picker("副歌定位", selection: $settings.chorusDisplayMode) {
-                ForEach(ChorusDisplayMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+        }
+        #if os(iOS)
+        let showControlBar = matchesSearch("播放器", "播放控制条") || matchesMiniPlayerProgressRow || matchesMiniPlayerTrackButtonsRow || matchesMiniPlayerLyricsRow
+        if showControlBar {
+            Section("播放控制条") {
+                if matchesSearch("播放器", "播放控制条") || matchesMiniPlayerProgressRow {
+                    Toggle(isOn: $settings.miniPlayerProgressEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("播放控制条进度条美化")
+                            Text("在底部播放控制条中用主题色填充显示当前播放进度")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .id("播放控制条进度条美化")
+                }
+                if matchesSearch("播放器", "播放控制条") || matchesMiniPlayerTrackButtonsRow {
+                    Toggle(isOn: $settings.miniPlayerTrackButtonsEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("播放控制条切歌按钮")
+                            Text("关闭后隐藏底部播放控制条的上下切歌按钮，可通过左右滑动歌曲信息切换")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .id("播放控制条切歌按钮")
+                }
+                if matchesSearch("播放器", "播放控制条") || matchesMiniPlayerLyricsRow {
+                    Toggle(isOn: $settings.miniPlayerLyricsEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("播放控制条歌词")
+                            Text("在底部播放控制条中显示当前歌词，宽度自动适应按钮布局")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .id("播放控制条歌词")
                 }
             }
-            .id("副歌定位")
-            }
-            if matchesSearch("播放器") || matchesBottomActionsRow {
-            bottomActionsLink
-                .accessibilityIdentifier("playerBottomActionsSettingsLink")
-                .id("底部常用功能管理")
+        }
+        #endif
+        let showSystemPlayer = matchesSearch("播放器", "系统播放器") || matchesLockScreenArtworkRow || matchesSystemPlayerLyricsRow
+        if showSystemPlayer {
+            Section("系统播放器") {
+                if matchesSearch("播放器", "系统播放器") || matchesLockScreenArtworkRow {
+                    Toggle(isOn: $settings.lockScreenArtworkEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("系统锁屏全屏封面")
+                            Text("在支持的锁定屏幕上显示全屏静态封面。视频由封面在本机生成并缓存，最多占用 100 MiB。实际展示由系统及辅助功能设置决定。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .id("系统锁屏全屏封面")
+                }
+                #if os(iOS)
+                if matchesSearch("播放器", "系统播放器") || matchesSystemPlayerLyricsRow {
+                    Toggle(isOn: $settings.systemPlayerLyricsEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("系统播放器歌词")
+                            Text("关闭后，锁屏和控制中心第一行显示歌名，第二行显示歌手。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .id("系统播放器歌词")
+                }
+                #endif
             }
         }
         #if os(iOS)
@@ -1675,6 +1775,12 @@ struct SettingsView: View {
     @ViewBuilder private var appearanceSection: some View {
         Section("外观") {
             #if os(iOS)
+            Picker("主页风格", selection: $libraryLayoutStyle) {
+                Text("列表主页").tag("list")
+                Text("大图主页").tag("bigCover")
+            }
+            .pickerStyle(.menu)
+            .id("主页风格")
             if matchesLibraryGlassRow {
             Toggle(isOn: $libraryGlassOn) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -2245,6 +2351,18 @@ private struct PlaybackSourcesInfoSheet: View {
 }
 
 #if os(iOS)
+/// iOS 16 上二级设置页在 push 转场期间使用透明 `scrollEdgeAppearance`，若列表已恢复
+/// 滚动偏移，首行内容会直接透出并与导航栏标题重叠，动画结束时再突现白底造成顶部闪烁。
+private struct IOS16SettingsSubpageNavBarModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #unavailable(iOS 17.0) {
+            content.toolbarBackground(.visible, for: .navigationBar)
+        } else {
+            content
+        }
+    }
+}
+
 /// Form 在 iOS 16 起由列表承载；首行离屏后仍由设置页持有观察者。
 @MainActor
 private final class SettingsScrollMemory: ObservableObject {
@@ -2265,17 +2383,34 @@ private final class SettingsScrollMemory: ObservableObject {
             }
         }
         DispatchQueue.main.async { [weak self, weak scroll] in
-            guard let self, let list = scroll, self.list === list, !list.isTracking else { return }
-            list.layoutIfNeeded()
-            if !restoreOffset {
-                offset.wrappedValue = Double(max(0, list.contentOffset.y + list.adjustedContentInset.top))
-                return
+            guard let self, let list = scroll, self.list === list else { return }
+            self.restoreIfReady(list, offset: offset, restoreOffset: restoreOffset, retriesLeft: 3)
+        }
+    }
+
+    private func restoreIfReady(_ list: UIScrollView, offset: Binding<Double>, restoreOffset: Bool, retriesLeft: Int) {
+        guard self.list === list, list.window != nil, !list.isTracking, !list.isDragging, !list.isDecelerating else { return }
+        list.layoutIfNeeded()
+        if !restoreOffset {
+            offset.wrappedValue = Double(max(0, list.contentOffset.y + list.adjustedContentInset.top))
+            return
+        }
+        let y = offset.wrappedValue
+        // 原本就在顶部时不再写 contentOffset，避免干扰 iOS 16 大标题展开或触发顶栏跳闪。
+        guard y > 0.5 else { return }
+        let top = list.adjustedContentInset.top
+        // push 初期 adjustedContentInset.top 可能尚未就位；此时写入偏移会把内容拉进导航栏后方。
+        if (top <= 0 || list.contentSize.height <= 0) && retriesLeft > 0 {
+            DispatchQueue.main.async { [weak self, weak list] in
+                guard let self, let list else { return }
+                self.restoreIfReady(list, offset: offset, restoreOffset: restoreOffset, retriesLeft: retriesLeft - 1)
             }
-            let y = offset.wrappedValue
-            let top = list.adjustedContentInset.top
-            let bottom = list.contentSize.height + list.adjustedContentInset.bottom - list.bounds.height
-            list.setContentOffset(CGPoint(x: list.contentOffset.x, y: max(-top, min(CGFloat(y) - top, bottom))),
-                                  animated: false)
+            return
+        }
+        let bottom = list.contentSize.height + list.adjustedContentInset.bottom - list.bounds.height
+        let targetY = max(-top, min(CGFloat(y) - top, max(-top, bottom)))
+        if abs(list.contentOffset.y - targetY) > 0.5 {
+            list.setContentOffset(CGPoint(x: list.contentOffset.x, y: targetY), animated: false)
         }
     }
 }

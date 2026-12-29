@@ -170,6 +170,7 @@ struct NowPlayingView: View {
         .ignoresSafeArea()
         #endif
         #if os(iOS)
+        .modifier(RepeatCountPresenter())
         .preferredColorScheme(legacyPlayerOverlay ? nil : .dark)
         #else
         .preferredColorScheme(.dark)
@@ -485,7 +486,12 @@ struct NowPlayingView: View {
             }
             .frame(maxWidth: .infinity)
 
-            if player.isFMMode {
+            #if os(iOS)
+            let showFavoriteLeft = player.isFMMode || player.isStyleRadioMode
+            #else
+            let showFavoriteLeft = player.isFMMode
+            #endif
+            if showFavoriteLeft {
                 Group {
                     if let track = player.currentTrack {
                         let liked = account.isLiked(track)
@@ -1381,7 +1387,12 @@ struct NowPlayingView: View {
             }
             .frame(maxWidth: .infinity)
 
-            if player.isFMMode {
+            #if os(iOS)
+            let showFavoriteLeft = player.isFMMode || player.isStyleRadioMode
+            #else
+            let showFavoriteLeft = player.isFMMode
+            #endif
+            if showFavoriteLeft {
                 Group {
                     if let track = player.currentTrack {
                         let liked = account.isLiked(track)
@@ -1940,6 +1951,7 @@ private struct IOSImmersiveLyricsColumn: View {
                     alignment: settings.lyricsAlignment.nsTextAlignment,
                     flow: flow
                 )
+                .background { if isActive { ActiveLyricPosition(lineID: line.id) } }
 
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
@@ -1996,6 +2008,11 @@ private struct ImmersiveArtworkFramePreferenceKey: PreferenceKey {
 
 private struct CompactTrackHeader: View {
     @AppStorage("player.artworkFlow") private var artworkFlow = true
+    #if os(iOS)
+    @AppStorage("customGlass") private var customGlass = false
+    @Environment(\.editRepeatCount) private var editRepeatCount
+    @Environment(\.openLogin) private var openLogin
+    #endif
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
@@ -2088,6 +2105,64 @@ private struct CompactTrackHeader: View {
                     .accessibilityLabel(liked ? "取消收藏" : "收藏")
                     .accessibilityIdentifier("immersiveFavoriteButton")
 
+                    #if os(iOS)
+                    if #unavailable(iOS 26.0), !customGlass {
+                        IOSLegacyPlayerMoreMenuButton(config: .init(
+                            track: track,
+                            player: player,
+                            account: account,
+                            settings: settings,
+                            artworkFlow: $artworkFlow,
+                            showsBottomActions: true,
+                            showsAirPlay: false,
+                            showsPlaybackMode: true,
+                            onComments: { commentsTrack = track },
+                            onLyricSize: { showLyricSize = true },
+                            onBottomActions: { showBottomActionsSettings = true },
+                            onAddToPlaylist: { showAddToPlaylist = true },
+                            onSoundEffects: onOpenSoundEffects,
+                            onAirPlay: nil,
+                            onEditRepeatCount: editRepeatCount,
+                            onOpenLogin: openLogin,
+                            symbolSize: 21,
+                            symbolWeight: .medium,
+                            tintColor: UIColor.white.withAlphaComponent(0.88)
+                        ))
+                        .frame(width: 44, height: 44)
+                    } else {
+                        compactSwiftUIMoreMenu(for: track)
+                    }
+                    #else
+                    compactSwiftUIMoreMenu(for: track)
+                    #endif
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .addToPlaylistPicker(isPresented: $showAddToPlaylist) {
+            player.currentTrack.map { AddToPlaylistSheet(track: $0) }
+        }
+        .sheet(isPresented: $showLyricSize) {
+            LyricSizeSheet()
+        }
+        .sheet(isPresented: $showBottomActionsSettings) {
+            NavigationStack {
+                PlayerBottomActionsSettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showBottomActionsSettings = false }
+                        }
+                    }
+            }
+            .environmentObject(settings)
+        }
+        .sheet(item: $commentsTrack) { track in
+            SongCommentsView(track: track)
+        }
+    }
+
+    @ViewBuilder
+    private func compactSwiftUIMoreMenu(for track: Track) -> some View {
                     PlayerMoreMenu(title: track.name) {
                         SongCommentsMenuButton(track: track, showsIcons: true) {
                             commentsTrack = track
@@ -2136,11 +2211,6 @@ private struct CompactTrackHeader: View {
                         }
                         TrackDownloadActions(track: track, showsIcons: true)
                         Divider()
-                        Button {
-                            player.addToPlayNext(track)
-                        } label: {
-                            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
-                        }
 
                         Button {
                             showAddToPlaylist = true
@@ -2189,24 +2259,14 @@ private struct CompactTrackHeader: View {
                                     Label("单曲循环", systemImage: "repeat.1")
                                 }
                             }
+                            RepeatCountButton()
                         } label: {
                             Label(currentPlayModeTitle, systemImage: currentPlayModeIcon)
                         }
 
-                        TrackBlacklistMenu(track: track, showsIcons: true)
                         SleepTimerMenu(player: player)
-
-                        Divider()
                         #endif
 
-                        Button {
-                            Platform.copyToPasteboard(
-                                string: Upstream.songPageURL(id: track.id)?.absoluteString ?? ""
-                            )
-                            ToastCenter.shared.show(String(localized: "链接已复制"))
-                        } label: {
-                            Label("复制链接", systemImage: "link")
-                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 21, weight: .medium))
@@ -2222,30 +2282,6 @@ private struct CompactTrackHeader: View {
                     #endif
                     .accessibilityLabel("更多操作")
                     .accessibilityIdentifier("immersiveMoreMenu")
-                }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .addToPlaylistPicker(isPresented: $showAddToPlaylist) {
-            player.currentTrack.map { AddToPlaylistSheet(track: $0) }
-        }
-        .sheet(isPresented: $showLyricSize) {
-            LyricSizeSheet()
-        }
-        .sheet(isPresented: $showBottomActionsSettings) {
-            NavigationStack {
-                PlayerBottomActionsSettingsView()
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { showBottomActionsSettings = false }
-                        }
-                    }
-            }
-            .environmentObject(settings)
-        }
-        .sheet(item: $commentsTrack) { track in
-            SongCommentsView(track: track)
-        }
     }
 }
 
@@ -2444,7 +2480,7 @@ private struct CompactTransportControls: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if player.isFMMode {
+            if player.isFMMode || player.isStyleRadioMode {
                 if let track = player.currentTrack {
                     let liked = account.isLiked(track)
                     FavoriteAccountButton(track: track) {
@@ -2515,7 +2551,8 @@ private struct LyricsQuickDisplayToggles: View {
         player.lyrics?.lines.contains { $0.furigana != nil } == true
     }
 
-    private var hasPronunciation: Bool { hasRomaji || hasFurigana }
+    private var offerJyutping: Bool { player.lyrics?.canRequestJyutping == true }
+    private var hasPronunciation: Bool { hasRomaji || hasFurigana || offerJyutping }
 
     private var pronunciationEnabled: Bool {
         switch settings.lyricsAnnotation {
@@ -2554,12 +2591,13 @@ private struct LyricsQuickDisplayToggles: View {
 
     private func pronunciationButton(ink: Color) -> some View {
         quickButton(title: "音", isOn: pronunciationEnabled, ink: ink,
-                    label: pronunciationEnabled ? "隐藏发音" : "显示发音") {
+                    label: pronunciationEnabled ? "隐藏发音" : (offerJyutping ? "显示粤拼" : "显示发音")) {
             AppTouchFeedback.perform()
             if pronunciationEnabled {
                 settings.lyricsAnnotation = .off
             } else {
-                settings.lyricsAnnotation = hasRomaji ? .romaji : .furigana
+                if offerJyutping { player.requestJyutping() }
+                settings.lyricsAnnotation = (hasRomaji || offerJyutping) ? .romaji : .furigana
             }
         }
     }
@@ -2826,6 +2864,7 @@ private struct CompactSecondaryControls: View {
                         Label("单曲循环", systemImage: "repeat.1")
                     }
                 }
+                RepeatCountButton()
             }
 
         case .sleep:
@@ -3265,6 +3304,7 @@ private struct IOSMinimalLyricsColumn: View {
                     alignment: settings.lyricsAlignment.nsTextAlignment,
                     flow: flow
                 )
+                .background { if isActive { ActiveLyricPosition(lineID: line.id) } }
                     .fixedSize(horizontal: false, vertical: true)
                     .scaleEffect(isActive ? 1.02 : 16.0 / 17.0, anchor: settings.lyricsAlignment.scaleAnchor)
 
@@ -3306,6 +3346,11 @@ private struct MinimalLyricCentersKey: PreferenceKey {
 
 private struct MinimalTrackInfoRow: View {
     @AppStorage("player.artworkFlow") private var artworkFlow = true
+    #if os(iOS)
+    @AppStorage("customGlass") private var customGlass = false
+    @Environment(\.editRepeatCount) private var editRepeatCount
+    @Environment(\.openLogin) private var openLogin
+    #endif
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
@@ -3426,7 +3471,48 @@ private struct MinimalTrackInfoRow: View {
         .accessibilityIdentifier("immersiveFavoriteButton")
     }
 
+    @ViewBuilder
     private func moreMenu(for track: Track) -> some View {
+        #if os(iOS)
+        if #unavailable(iOS 26.0), !customGlass {
+            IOSLegacyPlayerMoreMenuButton(config: .init(
+                track: track,
+                player: player,
+                account: account,
+                settings: settings,
+                artworkFlow: $artworkFlow,
+                showsBottomActions: true,
+                showsAirPlay: true,
+                showsPlaybackMode: false,
+                onComments: { commentsTrack = track },
+                onLyricSize: { showLyricSize = true },
+                onBottomActions: { showBottomActionsSettings = true },
+                onAddToPlaylist: { showAddToPlaylist = true },
+                onSoundEffects: nil,
+                onAirPlay: { airPlayRequest += 1 },
+                onEditRepeatCount: editRepeatCount,
+                onOpenLogin: openLogin,
+                symbolSize: 22,
+                symbolWeight: .medium,
+                tintColor: UIColor.white.withAlphaComponent(0.88)
+            ))
+            .frame(width: 44, height: 44)
+            .background {
+                RoutePickerButton(
+                    diameter: 1, glyphSize: 1, request: airPlayRequest,
+                    tint: .clear, background: .clear
+                )
+                .opacity(0.01)
+            }
+        } else {
+            minimalSwiftUIMoreMenu(for: track)
+        }
+        #else
+        minimalSwiftUIMoreMenu(for: track)
+        #endif
+    }
+
+    private func minimalSwiftUIMoreMenu(for track: Track) -> some View {
         PlayerMoreMenu(title: track.name) {
             SongCommentsMenuButton(track: track, showsIcons: true) {
                 commentsTrack = track
@@ -3481,11 +3567,6 @@ private struct MinimalTrackInfoRow: View {
                 Label("AirPlay", systemImage: "airplayaudio")
             }
 
-            Button {
-                player.addToPlayNext(track)
-            } label: {
-                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
-            }
 
             Button {
                 showAddToPlaylist = true
@@ -3496,20 +3577,9 @@ private struct MinimalTrackInfoRow: View {
             Divider()
 
             #if os(iOS)
-            TrackBlacklistMenu(track: track, showsIcons: true)
             SleepTimerMenu(player: player)
-
-            Divider()
             #endif
 
-            Button {
-                Platform.copyToPasteboard(
-                    string: Upstream.songPageURL(id: track.id)?.absoluteString ?? ""
-                )
-                ToastCenter.shared.show(String(localized: "链接已复制"))
-            } label: {
-                Label("复制链接", systemImage: "link")
-            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 22, weight: .medium))
@@ -3553,7 +3623,7 @@ private struct MinimalTransportControls: View {
             .accessibilityIdentifier("immersivePlaylistButton")
                 .frame(maxWidth: .infinity)
 
-            if player.isFMMode {
+            if player.isFMMode || player.isStyleRadioMode {
                 if let track = player.currentTrack {
                     let liked = account.isLiked(track)
                     FavoriteAccountButton(track: track) {

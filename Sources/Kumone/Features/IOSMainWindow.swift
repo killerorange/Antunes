@@ -8,6 +8,43 @@ public struct IOSMainWindow: View {
     public var body: some View { IOSPlaybackWindow(player: decks.focused) }
 }
 
+/// 旋转期间沿用旧画面的颜色，待新布局就位后淡出。只保留内存中的临时视图。
+private struct InterfaceRotationTransition: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Observer { Observer() }
+    func updateUIViewController(_ controller: Observer, context: Context) {}
+
+    final class Observer: UIViewController {
+        private static weak var previous: UIView?
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+        }
+
+        override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+            super.viewWillTransition(to: size, with: coordinator)
+            guard let window = viewIfLoaded?.window,
+                  (view.bounds.width > view.bounds.height) != (size.width > size.height) else { return }
+            SettingsManager.shared.cancelPendingSearchFocus()
+            Self.previous?.removeFromSuperview()
+            guard !UIAccessibility.isReduceMotionEnabled, !window.isHidden,
+                  let snapshot = window.snapshotView(afterScreenUpdates: false) else { return }
+            snapshot.isUserInteractionEnabled = false
+            snapshot.accessibilityElementsHidden = true
+            snapshot.frame = window.bounds
+            snapshot.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin, .flexibleTopMargin, .flexibleBottomMargin]
+            window.addSubview(snapshot)
+            Self.previous = snapshot
+            let registered = coordinator.animate(alongsideTransition: { _ in
+                snapshot.center = CGPoint(x: size.width / 2, y: size.height / 2)
+                snapshot.alpha = 0
+            }, completion: { _ in snapshot.removeFromSuperview() })
+            if !registered { snapshot.removeFromSuperview() }
+        }
+    }
+}
+
 private var isIOS16System: Bool {
     if #available(iOS 17.0, *) { return false }
     return true
@@ -51,6 +88,7 @@ private struct IOSPlaybackWindow: View {
     @AppStorage("bottomBarLyrics") private var lyricsOpen = true
     @AppStorage("safariTabBar") private var safariTabBar = false
     @AppStorage("verticalTabBar") private var verticalTabBar = false
+    @AppStorage("solidTabBar") private var solidTabBar = false
     @AppStorage("tabOrder") private var tabOrder = "home,explore,fm,search,library"
     @AppStorage("startTab") private var startTab = "library"
 
@@ -100,6 +138,7 @@ private struct IOSPlaybackWindow: View {
                 player.startsWithCurrentOfficial = followsCurrentOfficial
             }
             .background(TouchFeedbackHost())
+            .background(InterfaceRotationTransition().allowsHitTesting(false))
             .modifier(FavoriteDestinationPresenter(enabled: !player.showNowPlaying))
             .tint(Theme.accent)
             .modifier(AppToggleStyleModifier())
@@ -362,7 +401,7 @@ private struct IOSPlaybackWindow: View {
     }
 
     private var usesIPadSidebar: Bool {
-        UIDevice.current.userInterfaceIdiom == .pad && showsBottomNavigation && !verticalTabBar && !dualBar
+        UIDevice.current.userInterfaceIdiom == .pad && showsBottomNavigation && !verticalTabBar && !dualBar && !solidTabBar
     }
 
     @ViewBuilder
@@ -402,8 +441,11 @@ private struct IOSPlaybackWindow: View {
             .environmentObject(player)
             .environmentObject(account)
             .environmentObject(settings)
+            .environment(\.openDestination, openDestination)
         }
+        .background(InterfaceRotationTransition().allowsHitTesting(false))
         .modifier(NowPlayingLoginPresenter())
+        .modifier(PlayerScreenAwake(player: player, settings: settings))
         // The fullScreenCover sits above the root toast overlay, so re-host the
         // same ToastCenter on the page (#182).
         .overlay(alignment: .top) {
@@ -424,7 +466,7 @@ private struct IOSPlaybackWindow: View {
         // Kumone 原版的原生底栏 + 底部 accessory 播放控制器；旧的自定义
         // 底栏、头像折叠、歌词胶囊和自绘迷你播放条都不再构建。
         Group {
-            if !dualBar, !verticalTabBar, safariTabBar, #available(iOS 26.0, *) {
+            if !dualBar, !verticalTabBar, !solidTabBar, safariTabBar, #available(iOS 26.0, *) {
                 if customGlass {
                     customSafariInterface
                 } else {
@@ -647,6 +689,17 @@ private struct IOSPlaybackWindow: View {
             let clearance: CGFloat = {
                 if isReadingConversation { return 0 }
                 if dualBar { return isLandscape && size.width >= 600 ? 64 : 132 }
+                if solidTabBar {
+                    guard hasTrack || showsBottomNavigation else {
+                        return Theme.Layout.scrollBreathingMargin
+                    }
+                    if isLandscape {
+                        return SolidBottomDock.landscapeHeight + landscapeBreathing
+                    }
+                    let tabsH: CGFloat = showsBottomNavigation ? (showsTabBarLabels ? 52 : 48) : 0
+                    let miniH: CGFloat = hasTrack ? (SolidBottomDock.miniHeight + (showsBottomNavigation ? 12 : 16)) : 0
+                    return tabsH + miniH + 12
+                }
                 guard verticalTabBar || hasTrack || showsBottomBar else {
                     return Theme.Layout.scrollBreathingMargin
                 }
@@ -684,10 +737,21 @@ private struct IOSPlaybackWindow: View {
             .overlay(alignment: .bottom) {
                 Group {
                 if !isReadingConversation && (dualBar || verticalTabBar) {
+                    // iOS 26.x 竖屏下 TabView 隐藏底栏后仍保留 34pt 底部安全区，
+                    // 内层 ignoresSafeArea 不会把定高 VerticalBottomDock 压到底部，
+                    // 传 landscapeBottomInset(20) 会叠加成 54pt 偏高；仅对 26.x 竖屏
+                    // 改用与常规底栏一致的 bottomOffset(-14)，落回距底 20pt，不触碰 iOS 27+。
+                    let isIOS26Portrait = !isLandscape
+                        && ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26
+                    let verticalBottomPadding = isIOS26Portrait ? bottomOffset : landscapeBottomInset
                     VerticalBottomDock(items: visibleTabItems, selection: tabSelection,
                                        onReselect: { popToRoot($0) }, transitionNamespace: nowPlayingTransition,
-                                       bottomPadding: landscapeBottomInset, size: size, dual: dualBar)
-                        .ignoresSafeArea(.container, edges: .bottom)
+                                       bottomPadding: verticalBottomPadding, size: size, dual: dualBar)
+                        .ignoresSafeArea(.container, edges: isIOS26Portrait ? [] : .bottom)
+                } else if !isReadingConversation && solidTabBar {
+                    SolidBottomDock(items: visibleTabItems, selection: tabSelection,
+                                    showsNavigation: showsBottomNavigation, isLandscape: isLandscape,
+                                    onReselect: { popToRoot($0) }, transitionNamespace: nowPlayingTransition)
                 } else if !isReadingConversation {
                 layout {
                     if hasTrack {
@@ -1663,6 +1727,28 @@ private enum NowPlayingTransitionID {
     static let surface = "now-playing-surface"
 }
 
+private struct PlayerScreenAwake: ViewModifier {
+    @ObservedObject var player: PlayerService
+    @ObservedObject var settings: SettingsManager
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var ownsIdleTimer = false
+
+    func body(content: Content) -> some View {
+        let enabled = settings.keepPlayerScreenOn && player.showNowPlaying && player.isPlaying && scenePhase == .active
+        return content
+            .onAppear { update(enabled) }
+            .onChange(of: enabled) { update($0) }
+            .onDisappear { update(false) }
+    }
+
+    private func update(_ enabled: Bool) {
+        guard enabled != ownsIdleTimer else { return }
+        if enabled && UIApplication.shared.isIdleTimerDisabled { return }
+        UIApplication.shared.isIdleTimerDisabled = enabled
+        ownsIdleTimer = enabled
+    }
+}
+
 /// Login requested from the player must be presented by the player itself:
 /// the main window is already presenting its full-screen cover on iOS 18+.
 /// Keeping this state here also makes cancellation return to the same player.
@@ -1677,6 +1763,129 @@ private struct NowPlayingLoginPresenter: ViewModifier {
                 LoginSheet()
                     .environmentObject(account)
             }
+    }
+}
+
+// MARK: - 实体底栏（非悬浮）
+
+private struct SolidBottomDock: View {
+    static let miniHeight: CGFloat = 52
+    static let landscapeHeight: CGFloat = 60
+
+    let items: [GlassTabBar.Item]
+    @Binding var selection: IOSTab
+    let showsNavigation: Bool
+    let isLandscape: Bool
+    let onReselect: (IOSTab) -> Void
+    let transitionNamespace: Namespace.ID
+
+    @EnvironmentObject private var player: PlayerService
+    @AppStorage("tabBarShowsLabels") private var showsLabels = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var hasTrack: Bool { player.miniPlayerTrack != nil }
+
+    var body: some View {
+        if hasTrack || showsNavigation {
+            Group {
+                if isLandscape {
+                    HStack(spacing: 12) {
+                        if hasTrack {
+                            miniPlayer
+                                .frame(maxWidth: showsNavigation ? 360 : .infinity)
+                        }
+                        if showsNavigation {
+                            tabRow(height: 48)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                } else {
+                    VStack(spacing: 0) {
+                        if hasTrack {
+                            miniPlayer
+                                .padding(.horizontal, 12)
+                                .padding(.top, 8)
+                                .padding(.bottom, showsNavigation ? 4 : 8)
+                        }
+                        if showsNavigation {
+                            tabRow(height: showsLabels ? 52 : 48)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .background(alignment: .top) {
+                ZStack(alignment: .top) {
+                    (colorScheme == .dark
+                        ? Color(uiColor: .secondarySystemGroupedBackground)
+                        : Color(uiColor: .systemBackground))
+                        .ignoresSafeArea(.container, edges: .bottom)
+                    Color(uiColor: .separator)
+                        .opacity(colorScheme == .dark ? 0.55 : 0.35)
+                        .frame(height: 0.5)
+                }
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.05), radius: 8, y: -2)
+            }
+        }
+    }
+
+    private var miniPlayer: some View {
+        IOSMiniPlayerBar(presentation: .solidDock, overlayHeight: Self.miniHeight)
+            .nowPlayingTransitionSource(in: transitionNamespace)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: MiniPlayerFramePreference.self,
+                                           value: proxy.frame(in: .global))
+                }
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private func tabRow(height: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            ForEach(items) { item in
+                let isSelected = item.tab == selection
+                Button {
+                    if isSelected {
+                        onReselect(item.tab)
+                    } else {
+                        AppTouchFeedback.perform()
+                        selection = item.tab
+                    }
+                } label: {
+                    VStack(spacing: showsLabels ? 3 : 0) {
+                        tabIcon(item, selected: isSelected)
+                            .font(.system(size: 22, weight: .semibold))
+                        if showsLabels {
+                            Text(item.title)
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                    }
+                    .foregroundStyle(isSelected ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.secondary))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(item.title))
+                .accessibilityIdentifier("section-tab-\(item.tab.rawValue)")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .frame(height: height)
+    }
+
+    @ViewBuilder
+    private func tabIcon(_ item: GlassTabBar.Item, selected: Bool) -> some View {
+        if #available(iOS 26.0, *) {
+            SafariTabIcon(item: item, selected: selected)
+        } else if item.icon == "dot.radiowaves.right" {
+            Image(uiImage: GlassTabBar.radioImage)
+        } else {
+            Image(systemName: item.icon)
+                .symbolVariant(selected ? .fill : .none)
+        }
     }
 }
 
@@ -2044,6 +2253,159 @@ private struct IOSMiniPlayerAccessory: View {
     }
 }
 
+/// The accessory can change width independently of device orientation.
+private struct SafariSongCaption: View {
+    @EnvironmentObject private var player: PlayerService
+    let track: Track
+    @ObservedObject var cursor: LyricsCursor
+    let primary, secondary: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let size: CGFloat = geo.size.width < 150 ? 12 : 13
+            let lines = player.currentTrack?.id == track.id ? player.lyrics?.lines ?? [] : []
+            let index = cursor.activeIndex ?? -1
+            let line = lines.indices.contains(index) ? lines[index] : nil
+            let next = lines.indices.contains(index + 1) ? lines[index + 1].time : nil
+            let text = line?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let metadata = [text.isEmpty ? "" : track.name, track.artistNames, track.album.name]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+            VStack(alignment: .leading, spacing: 1) {
+                if let line, !text.isEmpty {
+                    SafariTimedText(clock: player.clock, segments: LyricStripPill.captionSegments(
+                        line, next: next, width: max(1, geo.size.width - 2), size: size))
+                } else {
+                    Text(verbatim: track.name)
+                }
+                Text(verbatim: metadata)
+                    .font(.system(size: 9))
+                    .foregroundStyle(secondary)
+            }
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(primary)
+            .lineLimit(1)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+            .clipped()
+        }
+        .frame(height: 28)
+        .environment(\.dynamicTypeSize, .large)
+    }
+}
+
+private struct SafariTimedText: View {
+    @ObservedObject var clock: PlaybackClock
+    let segments: [(start: TimeInterval, text: String)]
+
+    var body: some View {
+        Text(verbatim: segments.last(where: { $0.start <= clock.progress })?.text ?? segments.first?.text ?? "")
+    }
+}
+
+/// 只在新图可用时替换上一帧，切歌取消后不让旧请求覆盖新封面。
+private struct MiniTrackArtwork: View {
+    let url: URL?
+    @State private var image: UIImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if let cover = image ?? url.flatMap({ ImageCache.shared.cachedPreview(for: $0) }) {
+                Image(uiImage: cover).resizable().scaledToFill()
+                    .id(ObjectIdentifier(cover)).transition(.opacity)
+            } else {
+                Color.secondary.opacity(0.12).overlay(Image(systemName: "music.note").foregroundStyle(.secondary))
+            }
+        }
+        .task(id: url) {
+            guard let url else { image = nil; return }
+            let preview = ImageCache.shared.cachedPreview(for: url)
+            if let preview { replace(preview) }
+            let result = await ImageCache.shared.image(for: url)
+            guard !Task.isCancelled else { return }
+            replace(result ?? preview)
+        }
+    }
+
+    private func replace(_ next: UIImage?) {
+        guard !Task.isCancelled, image !== next else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { image = next }
+    }
+}
+
+/// 每次触摸单独仲裁。拖动只在越过系统点击容差后接管，不屏蔽下一次轻点。
+private struct MiniTrackGesture: ViewModifier {
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var offset: CGFloat
+    let width: CGFloat
+    @GestureState private var dragging = false
+    @State private var horizontal: Bool?
+    @State private var revision = 0
+
+    private func open() {
+        guard !player.showNowPlaying else { return }
+        AppTouchFeedback.perform()
+        player.showNowPlaying = true
+    }
+
+    func body(content: Content) -> some View {
+        let tap = LongPressGesture(minimumDuration: 0.4).exclusively(before: TapGesture().onEnded { open() })
+        content.highPriorityGesture(drag.exclusively(before: tap))
+            .accessibilityAction { open() }
+            .onChange(of: dragging) { active in
+                if !active && horizontal != nil { horizontal = nil; settle() }
+            }
+    }
+
+    private func settle() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.21)) { offset = 0 }
+    }
+
+    private var drag: some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .local)
+            .updating($dragging) { _, active, _ in active = true }
+            .onChanged { value in
+                let dx = value.translation.width
+                if horizontal == nil {
+                    revision &+= 1
+                    horizontal = abs(dx) > abs(value.translation.height) * 1.15
+                }
+                guard horizontal == true else { return }
+                let available = dx < 0 ? player.nextPreviewTrack != nil : player.previousPreviewTrack != nil
+                let distance = available ? min(abs(dx), width) : min(24, abs(dx) * 0.22)
+                offset = dx < 0 ? -distance : distance
+            }
+            .onEnded { value in
+                let dx = value.translation.width
+                let predicted = value.predictedEndTranslation.width
+                let commit = abs(dx) >= min(56, max(34, width * 0.34)) ||
+                    (abs(dx) >= 16 && dx * predicted > 0 && abs(predicted) >= 80)
+                let locked = horizontal == true
+                horizontal = nil
+                guard locked, commit, abs(dx) > abs(value.translation.height),
+                      player.miniPlayerTrack != nil, dx < 0 || player.previousPreviewTrack != nil else {
+                    settle()
+                    return
+                }
+                let before = player.miniPlayerTrack?.id
+                let target = dx < 0 ? player.nextPreviewTrack : player.previousPreviewTrack
+                AppTouchFeedback.perform()
+                if dx < 0 { player.next() } else { player.previous() }
+                guard let target, target.id != before, player.miniPlayerTrack?.id == target.id else {
+                    settle()
+                    return
+                }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    offset = dx < 0 ? max(-width, dx) + width : min(width, dx) - width
+                }
+                let token = revision
+                DispatchQueue.main.async { if revision == token { settle() } }
+            }
+    }
+}
+
 /// Kumone 原版 iOS 底部 accessory 播放控制器的 SwiftUI 移植。
 ///
 /// 对应备用源码 `Features/Player/IOSMiniPlayerView+iOS.swift`：
@@ -2056,7 +2418,10 @@ private struct IOSMiniPlayerAccessory: View {
 private struct KumoneSafariMiniPlayer: View {
     let presentation: IOSMiniPlayerBar.Presentation
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var settings = SettingsManager.shared
     @Environment(\.ios26DockLockedColorScheme) private var dockScheme
+    @State private var trackSwipeOffset: CGFloat = 0
+    @State private var captionWidth: CGFloat = 140
 
     private var isInline: Bool { presentation == .inlineAccessory }
 
@@ -2072,17 +2437,16 @@ private struct KumoneSafariMiniPlayer: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Button {
-                player.showNowPlaying = true
-            } label: {
-                summary
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(accessibilityLabel)
-            .accessibilityHint("打开正在播放")
-            .accessibilityIdentifier("mini-player-now-playing")
+            summary
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .modifier(MiniTrackGesture(offset: $trackSwipeOffset, width: captionWidth))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(accessibilityLabel)
+                .accessibilityHint("打开正在播放")
+                .accessibilityIdentifier("mini-player-now-playing")
 
-            if !isInline {
+            if !isInline && settings.miniPlayerTrackButtonsEnabled {
                 transportButton(
                     symbol: "backward.fill",
                     size: 14,
@@ -2104,7 +2468,7 @@ private struct KumoneSafariMiniPlayer: View {
                 action: player.togglePlayPause
             )
 
-            if !isInline {
+            if !isInline && settings.miniPlayerTrackButtonsEnabled {
                 transportButton(
                     symbol: "forward.fill",
                     size: 14,
@@ -2120,8 +2484,11 @@ private struct KumoneSafariMiniPlayer: View {
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
         .background {
-            if let dockScheme {
-                Capsule().fill(Color(IOS26DockPalette.uiBackingColor(isDark: dockScheme == .dark)))
+            ZStack {
+                if let dockScheme {
+                    Capsule().fill(Color(IOS26DockPalette.uiBackingColor(isDark: dockScheme == .dark)))
+                }
+                MiniPlayerProgressFill(clock: player.clock, duration: player.duration, trackID: player.miniPlayerTrack?.id)
             }
         }
         .contentShape(Rectangle())
@@ -2130,31 +2497,62 @@ private struct KumoneSafariMiniPlayer: View {
 
     private var summary: some View {
         HStack(alignment: .top, spacing: 8) {
-            CachedAsyncImage(url: player.miniPlayerTrack?.album.picUrl?.resizedImageURL(128))
+            MiniTrackArtwork(url: player.miniPlayerTrack?.album.picUrl?.resizedImageURL(128))
                 .frame(width: artworkSize, height: artworkSize)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
                 .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
 
-            VStack(alignment: .leading, spacing: metadataSpacing) {
-                Text(player.miniPlayerTrack?.name ?? "")
-                    .font(.system(size: isInline ? 10 : 13, weight: .semibold))
-                    .foregroundStyle(primaryForeground)
-                    .lineLimit(1)
+            ZStack(alignment: .leading) {
+                if trackSwipeOffset > 0, let prev = player.previousPreviewTrack {
+                    safariTrackLabels(for: prev)
+                        .offset(x: trackSwipeOffset - captionWidth)
+                }
 
-                Text(player.miniPlayerTrack?.artistNames ?? "")
-                    .font(.system(size: isInline ? 8 : 10))
-                    .foregroundStyle(secondaryForeground)
-                    .lineLimit(1)
+                if (isInline || settings.miniPlayerLyricsEnabled), let track = player.miniPlayerTrack {
+                    SafariSongCaption(track: track, cursor: player.lyricsCursor,
+                                      primary: primaryForeground, secondary: secondaryForeground)
+                        .offset(x: trackSwipeOffset)
+                } else {
+                    safariTrackLabels(for: player.miniPlayerTrack)
+                        .offset(x: trackSwipeOffset)
+                }
+
+                if trackSwipeOffset < 0, let next = player.nextPreviewTrack {
+                    safariTrackLabels(for: next)
+                        .offset(x: trackSwipeOffset + captionWidth)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { if proxy.size.width > 1 { captionWidth = proxy.size.width } }
+                        .onChange(of: proxy.size.width) { _, w in if w > 1 { captionWidth = w } }
+                }
+            }
+            .clipped()
         }
         .contentShape(Rectangle())
         .frame(maxWidth: .infinity, alignment: .leading)
         .opacity(player.miniPlayerTrack == nil ? 0 : 1)
     }
 
+    private func safariTrackLabels(for track: Track?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(track?.name ?? "")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(primaryForeground)
+                .lineLimit(1)
+            Text(track?.artistNames ?? "")
+                .font(.system(size: 10))
+                .foregroundStyle(secondaryForeground)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var artworkSize: CGFloat { isInline ? 28 : 32 }
-    private var metadataSpacing: CGFloat { isInline ? 2 : 3 }
+
 
     private func transportButton(
         symbol: String,
@@ -2186,10 +2584,12 @@ private struct KumoneSafariMiniPlayer: View {
     private var expandGesture: some Gesture {
         DragGesture(minimumDistance: 8)
             .onEnded { value in
+                guard abs(value.translation.height) > abs(value.translation.width) * 1.5 else { return }
                 guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
                     translation: value.translation.height,
                     predictedTranslation: value.predictedEndTranslation.height
                 ) else { return }
+                guard !player.showNowPlaying else { return }
                 AppTouchFeedback.perform()
                 player.showNowPlaying = true
             }
@@ -2223,13 +2623,15 @@ struct IOSMiniPlayerBar: View {
         case bottomAccessory
         case inlineAccessory
         case legacyOverlay
+        case solidDock
 
         var isInline: Bool { self == .inlineAccessory }
-        var drawsBackground: Bool { self == .legacyOverlay }
+        var drawsBackground: Bool { self == .legacyOverlay || self == .solidDock }
     }
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var settings = SettingsManager.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.ios26DockLockedColorScheme) private var dockScheme
     @Environment(\.openDestination) private var openDestination
@@ -2250,11 +2652,9 @@ struct IOSMiniPlayerBar: View {
     /// 横屏时和歌词、板块胶囊共用同一个玻璃容器，会让靠得够近的两片玻璃吸在一起。
     var morphNamespace: Namespace.ID? = nil
 
-    /// 长按发生的时刻。系统 `Button` 和 `TapGesture` 都在**抬手**时触发，
-    /// 所以长按之后松手同样会「进入播放页」；记下长按时刻，把紧跟着的那次
-    /// 抬手当成无效动作丢掉——长按只算按住，不产生跳转。
-    @State private var longPressAt: Date?
     @State private var showPlaybackQueue = false
+    @State private var trackSwipeOffset: CGFloat = 0
+    @State private var captionWidth: CGFloat = 140
 
     var body: some View {
         playerBarSurface
@@ -2263,12 +2663,8 @@ struct IOSMiniPlayerBar: View {
                 // 免得点了条子却没反应。
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture { openNowPlayingIfShortTap() }
+                    .gesture(LongPressGesture(minimumDuration: 0.4).exclusively(before: TapGesture().onEnded { showNowPlaying() }))
             }
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.4)
-                    .onEnded { _ in longPressAt = Date() }
-            )
             .simultaneousGesture(expandGesture)
             .sheet(isPresented: $showPlaybackQueue) {
                 IOSPlaybackQueueView()
@@ -2280,16 +2676,28 @@ struct IOSMiniPlayerBar: View {
             }
     }
 
-    /// 轻点一次进入播放页；长按之后的那次抬手不算。
-    private func openNowPlayingIfShortTap() {
-        if let t = longPressAt, Date().timeIntervalSince(t) < 0.6 { return }
-        longPressAt = nil
-        showNowPlaying()
-    }
-
     @ViewBuilder
     private var playerBarSurface: some View {
-        if presentation.drawsBackground {
+        if presentation == .solidDock {
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+            let base = colorScheme == .dark
+                ? Color(uiColor: .secondarySystemGroupedBackground)
+                : Color(uiColor: .systemBackground)
+            content
+                .frame(height: overlayHeight ?? SolidBottomDock.miniHeight)
+                .background {
+                    ZStack {
+                        base
+                        Theme.accent.opacity(colorScheme == .dark ? 0.14 : 0.08)
+                        MiniPlayerProgressFill(clock: player.clock, duration: player.duration, trackID: player.miniPlayerTrack?.id)
+                    }
+                }
+                .clipShape(shape)
+                .overlay {
+                    shape.strokeBorder(Color(uiColor: .separator).opacity(colorScheme == .dark ? 0.35 : 0.18),
+                                       lineWidth: 0.5)
+                }
+        } else if presentation.drawsBackground {
             // Same surface as the tab bar pill so the two read as one glass family.
             //
             // No `.shadow` here: Liquid Glass is composited by the system in its
@@ -2300,6 +2708,9 @@ struct IOSMiniPlayerBar: View {
             // never had one; the blur and the hairline are the separation.
             content
                 .frame(height: overlayHeight)
+                .background {
+                    MiniPlayerProgressFill(clock: player.clock, duration: player.duration, trackID: player.miniPlayerTrack?.id)
+                }
                 .nativeGlassCapsule()
                 .glassMorphID("player", in: morphNamespace)
                 .overlay {
@@ -2309,22 +2720,27 @@ struct IOSMiniPlayerBar: View {
                 }
         } else {
             content
+                .background {
+                    MiniPlayerProgressFill(clock: player.clock, duration: player.duration, trackID: player.miniPlayerTrack?.id)
+                }
         }
     }
 
     private var transportWidth: CGFloat {
         guard let verticalWidth else { return 44 }
-        return min(44, max(32, (verticalWidth - 112) / 4))
+        let count: CGFloat = settings.miniPlayerTrackButtonsEnabled ? 4 : 2
+        return min(44, max(32, (verticalWidth - 112) / count))
     }
 
     private var content: some View {
         HStack(spacing: verticalWidth == nil ? 4 : 0) {
             summarySlot
+                .padding(.trailing, settings.miniPlayerTrackButtonsEnabled ? 0 : 4)
                 .accessibilityIdentifier("mini-player-now-playing")
 
 
-            if !presentation.isInline {
-                if player.isFMMode {
+            if !presentation.isInline && settings.miniPlayerTrackButtonsEnabled {
+                if player.isFMMode || player.isStyleRadioMode {
                     if let track = player.currentTrack {
                         let liked = account.isLiked(track)
                         FavoriteAccountButton(track: track) {
@@ -2365,15 +2781,17 @@ struct IOSMiniPlayerBar: View {
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
             if !presentation.isInline {
-                Button(action: player.next) {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: transportWidth < 40 ? 16 : 19, weight: .heavy))
-                        .foregroundStyle(primaryForeground)
-                        .frame(width: transportWidth, height: 44)
-                        .contentShape(Rectangle())
+                if settings.miniPlayerTrackButtonsEnabled {
+                    Button(action: player.next) {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: transportWidth < 40 ? 16 : 19, weight: .heavy))
+                            .foregroundStyle(primaryForeground)
+                            .frame(width: transportWidth, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("下一首")
                 }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("下一首")
 
                 Button {
                     showPlaybackQueue = true
@@ -2396,45 +2814,78 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var summarySlot: some View {
-        Button(action: openNowPlayingIfShortTap) {
-            trackSummary(for: player.miniPlayerTrack)
-        }
-        .buttonStyle(.plain)
-        .frame(height: artworkSize)
-        .accessibilityLabel(nowPlayingAccessibilityLabel)
-        .accessibilityHint("打开正在播放")
+        trackSummary(for: player.miniPlayerTrack)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .modifier(MiniTrackGesture(offset: $trackSwipeOffset, width: captionWidth))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(nowPlayingAccessibilityLabel)
+            .accessibilityHint("打开正在播放")
     }
 
     private func trackSummary(for track: Track?) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            CachedAsyncImage(url: track?.album.picUrl?.resizedImageURL(128))
+        HStack(alignment: presentation == .solidDock ? .center : .top, spacing: presentation == .solidDock ? 10 : 8) {
+            MiniTrackArtwork(url: track?.album.picUrl?.resizedImageURL(128))
                 .frame(
                     width: artworkSize,
                     height: artworkSize
                 )
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: presentation == .solidDock ? 8 : Theme.Radius.small, style: .continuous))
                 .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
 
-            VStack(alignment: .leading, spacing: metadataSpacing) {
-                Text(track?.name ?? "")
-                    .font(titleFont)
-                    .foregroundStyle(primaryForeground)
-                    .lineLimit(1)
+            ZStack(alignment: .leading) {
+                if trackSwipeOffset > 0, let prev = player.previousPreviewTrack {
+                    trackLabels(for: prev)
+                        .offset(x: trackSwipeOffset - captionWidth)
+                }
 
-                Text(track?.artistNames ?? "")
-                    .font(artistFont)
-                    .foregroundStyle(secondaryForeground)
-                    .lineLimit(1)
+                if settings.miniPlayerLyricsEnabled, let track {
+                    SafariSongCaption(track: track, cursor: player.lyricsCursor,
+                                      primary: primaryForeground, secondary: secondaryForeground)
+                        .offset(x: trackSwipeOffset)
+                } else {
+                    trackLabels(for: track)
+                        .offset(x: trackSwipeOffset)
+                }
+
+                if trackSwipeOffset < 0, let next = player.nextPreviewTrack {
+                    trackLabels(for: next)
+                        .offset(x: trackSwipeOffset + captionWidth)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { if proxy.size.width > 1 { captionWidth = proxy.size.width } }
+                        .onChange(of: proxy.size.width) { w in if w > 1 { captionWidth = w } }
+                }
+            }
+            .clipped()
         }
         .contentShape(Rectangle())
         .frame(maxWidth: .infinity, alignment: .leading)
         .opacity(track == nil ? 0 : 1)
     }
 
+    private func trackLabels(for track: Track?) -> some View {
+        VStack(alignment: .leading, spacing: metadataSpacing) {
+            Text(track?.name ?? "")
+                .font(titleFont)
+                .foregroundStyle(primaryForeground)
+                .lineLimit(1)
+
+            Text(track?.artistNames ?? "")
+                .font(artistFont)
+                .foregroundStyle(secondaryForeground)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
     private var artworkSize: CGFloat {
-        presentation.isInline ? 28 : 32
+        if presentation == .solidDock { return 40 }
+        return presentation.isInline ? 28 : 32
     }
 
     private var titleFont: Font {
@@ -2460,6 +2911,7 @@ struct IOSMiniPlayerBar: View {
     private var expandGesture: some Gesture {
         DragGesture(minimumDistance: 8)
             .onEnded { value in
+                guard abs(value.translation.height) > abs(value.translation.width) * 1.5 else { return }
                 guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
                     translation: value.translation.height,
                     predictedTranslation: value.predictedEndTranslation.height
@@ -2469,8 +2921,45 @@ struct IOSMiniPlayerBar: View {
     }
 
     private func showNowPlaying() {
+        guard !player.showNowPlaying else { return }
         AppTouchFeedback.perform()
         player.showNowPlaying = true
+    }
+}
+
+private struct MiniPlayerProgressShape: Shape {
+    var fraction: Double
+
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let w = max(0, min(rect.width, rect.width * fraction))
+        return Path(CGRect(x: 0, y: 0, width: w, height: rect.height))
+    }
+}
+
+private struct MiniPlayerProgressFill: View {
+    @ObservedObject var clock: PlaybackClock
+    let duration: TimeInterval
+    let trackID: Int?
+    @ObservedObject private var settings = SettingsManager.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if settings.miniPlayerProgressEnabled, duration > 0 {
+            let fraction = min(1, max(0, clock.progress / duration))
+            let baseOpacity = colorScheme == .dark ? 0.28 : 0.20
+            MiniPlayerProgressShape(fraction: fraction)
+                .fill(Theme.accent.opacity(baseOpacity))
+                .animation(.linear(duration: 0.28), value: fraction)
+                .id(trackID)
+                .clipShape(Capsule())
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -2652,14 +3141,20 @@ struct IOSLibraryView: View {
     @AppStorage("showQuickMessages") private var showQuickMessages = true
 
     @AppStorage("libraryGlass") private var libraryGlassOn = false
+    @AppStorage("libraryLayoutStyle") private var libraryLayoutStyle = "list"
+    @AppStorage("bigCoverSectionOrder") private var bigCoverSectionOrder = ""
     @Binding var showLogin: Bool
     @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var player: PlayerService
     @Environment(\.openDestination) private var openDestination
     @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
     @ObservedObject private var allLikedModel = AllPlatformLikedModel.shared
+    @ObservedObject private var downloadManager = DownloadManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasUnreadMessages = false
     @State private var showQuickAccountPopover = false
+    @State private var showBigCoverSectionSort = false
+    @State private var bigCoverRecentTracks: [Track] = []
     @AppStorage("libraryOrder") private var libraryOrder = "liked,localPlaylists,daily,recents,collections,downloads,cloud,rank"
     @AppStorage("libraryShowsLiked") private var libraryShowsLiked = true
     @AppStorage("libraryShowsLocalPlaylists") private var libraryShowsLocalPlaylists = true
@@ -2757,27 +3252,27 @@ struct IOSLibraryView: View {
             }
         }
         var id: String { key }
-        @MainActor func sortItem(ownSource: String? = nil) -> NamedPlaylist {
+        @MainActor func sortItem(ownSource: String? = nil, canDelete: Bool = false) -> NamedPlaylist {
             switch self {
             case .allPlatformLiked:
                 return NamedPlaylist(id: key, name: "全平台收藏", trackCount: 0,
                                      source: "本地聚合", subtitle: "自动汇总各平台收藏",
-                                     coverURL: AllPlatformLikedModel.shared.rowCoverURL)
+                                     coverURL: AllPlatformLikedModel.shared.rowCoverURL, canDelete: false)
             case .local(let p):
                 return NamedPlaylist(id: key, name: p.name, trackCount: p.entries.count,
-                                     source: "本地聚合", coverURL: p.coverURL)
+                                     source: "本地聚合", coverURL: p.coverURL, canDelete: canDelete)
             case .own(let p):
                 return NamedPlaylist(id: key, name: p.name, trackCount: p.trackCount,
-                                     source: ownSource, coverURL: p.coverURL?.resizedImageURL(80))
+                                     source: ownSource, coverURL: p.coverURL?.resizedImageURL(80), canDelete: canDelete)
             case .ownQQ(let p):
                 return NamedPlaylist(id: key, name: p.name, trackCount: p.trackCount,
-                                     source: ownSource, coverURL: Self.qqCoverURL(p.coverURL))
+                                     source: ownSource, coverURL: Self.qqCoverURL(p.coverURL), canDelete: canDelete)
             case .other(let e):
                 return NamedPlaylist(id: key, name: e.playlist.name, trackCount: e.playlist.trackCount,
-                                     source: e.platform.displayName, coverURL: e.playlist.coverURL?.resizedImageURL(80))
+                                     source: e.platform.displayName, coverURL: e.playlist.coverURL?.resizedImageURL(80), canDelete: false)
             case .otherQQ(let e):
                 return NamedPlaylist(id: key, name: e.playlist.name, trackCount: e.playlist.trackCount,
-                                     source: "QQ 音乐", coverURL: Self.qqCoverURL(e.playlist.coverURL))
+                                     source: "QQ 音乐", coverURL: Self.qqCoverURL(e.playlist.coverURL), canDelete: false)
             }
         }
 
@@ -2812,6 +3307,72 @@ struct IOSLibraryView: View {
 
     private func orderedCreatedRows(isQQ: Bool) -> [LibraryCreatedRow] {
         PlaylistOrderStore.ordered(createdRows(isQQ: isQQ), platform: isQQ ? "qq" : "netease", key: \.key)
+    }
+
+    private func canDeleteCreatedRow(_ row: LibraryCreatedRow) -> Bool {
+        switch row {
+        case .local:
+            return true
+        case .own(let p):
+            guard p.specialType != 5, account.authenticatedAccountID != nil else { return false }
+            return ExtraPlatformAuthStore.shared.isLoggedIn || MusicClient.shared.authenticationFingerprint != nil
+        case .ownQQ(let p):
+            let dirid = p.dirid > 0 ? p.dirid : (qqAuth.createdPlaylists.first(where: { $0.id == p.id })?.dirid ?? 0)
+            return qqAuth.isLoggedIn && dirid > 0 && dirid != 201 && qqAuth.likedPlaylist?.id != p.id
+        case .allPlatformLiked, .other, .otherQQ:
+            return false
+        }
+    }
+
+    private func sortItems(for rows: [LibraryCreatedRow], ownSource: String? = nil) -> [NamedPlaylist] {
+        rows.map { $0.sortItem(ownSource: ownSource, canDelete: canDeleteCreatedRow($0)) }
+    }
+
+    @MainActor
+    private func deleteSortedPlaylist(_ item: NamedPlaylist) async throws {
+        if item.id.hasPrefix("local:") {
+            let localID = String(item.id.dropFirst("local:".count))
+            guard localID != "all-platform-liked" else { return }
+            guard LocalPlaylistStore.shared.deletePlaylist(id: localID) else {
+                throw NSError(domain: "LocalPlaylistStore", code: -1,
+                              userInfo: [NSLocalizedDescriptionKey: "未找到对应本地歌单"])
+            }
+            return
+        }
+        if item.id.hasPrefix("self:"), let playlistID = Int(item.id.dropFirst("self:".count)) {
+            let isExtra = ExtraPlatformAuthStore.shared.isLoggedIn
+            let owner = account.authenticatedAccountID
+            let scope = account.offlineScope
+            let binding = MusicClient.shared.authenticationFingerprint
+            guard owner != nil, scope != nil, isExtra || binding != nil else {
+                throw MusicAPIError.needLogin
+            }
+            if isExtra {
+                try await MusicAPI.deletePlaylist(id: playlistID, binding: nil)
+            } else if let binding {
+                try await MusicAPI.deletePlaylist(id: playlistID, binding: binding)
+            } else {
+                throw MusicAPIError.needLogin
+            }
+            if let scope {
+                await PlaylistSnapshotStore.shared.removePlaylist(id: playlistID, scope: scope)
+            }
+            guard owner == account.authenticatedAccountID, scope == account.offlineScope else { return }
+            account.userPlaylists.removeAll { $0.id == playlistID }
+            Task { await account.refreshLibrary() }
+            return
+        }
+        if item.id.hasPrefix("qq:") {
+            let rawID = String(item.id.dropFirst("qq:".count))
+            // `qq:<accountID>:<playlistID>` 属于其他账号，仅删除当前登录 QQ 账号的 `qq:<playlistID>`。
+            guard !rawID.contains(":"),
+                  let summary = qqAuth.createdPlaylists.first(where: { $0.id == rawID }),
+                  summary.dirid > 0, summary.dirid != 201, qqAuth.likedPlaylist?.id != summary.id else {
+                throw NSError(domain: "QQMusicAuth", code: -1,
+                              userInfo: [NSLocalizedDescriptionKey: "当前歌单不支持删除"])
+            }
+            try await qqAuth.deletePlaylist(dirid: summary.dirid)
+        }
     }
 
     /// 展示其他平台歌单时，当前平台自己的歌单也标注平台；关闭时不显示平台。
@@ -3090,7 +3651,9 @@ struct IOSLibraryView: View {
             if #unavailable(iOS 17.0) {
                 let split = HomeView.splitsLandscape(ios16LayoutSize)
                 Group {
-                    if split {
+                    if libraryLayoutStyle == "bigCover" {
+                        bigCoverLibrary(isLandscape: split, containerWidth: ios16LayoutSize.width)
+                    } else if split {
                         HStack(alignment: .top, spacing: 0) {
                             libraryList(columns: .left)
                                 .frame(width: Self.libraryColumnWidth(in: ios16LayoutSize))
@@ -3125,7 +3688,9 @@ struct IOSLibraryView: View {
                 GeometryReader { geo in
                     let split = HomeView.splitsLandscape(geo.size)
                     Group {
-                        if split {
+                        if libraryLayoutStyle == "bigCover" {
+                            bigCoverLibrary(isLandscape: split, containerWidth: geo.size.width)
+                        } else if split {
                             // 横屏：左栏用户信息 + 我的音乐，右栏创建/收藏的歌单，
                             // 两栏各是独立 List，滚动互不影响（与「推荐」页同一套判断）。
                             HStack(alignment: .top, spacing: 0) {
@@ -3158,6 +3723,10 @@ struct IOSLibraryView: View {
         }
         .navigationTitle("我的")
         .task { allLikedModel.load() }
+        .task(id: "\(libraryLayoutStyle)|\(account.offlineScope)") {
+            guard libraryLayoutStyle == "bigCover" else { return }
+            await loadBigCoverRecents()
+        }
         // 其他账号的歌单与当前平台无关，挂在这里保证任何平台分支下都会加载一次。
         .onReceive(NotificationCenter.default.publisher(for: PlaylistAddition.notification)) { note in
             guard let change = note.object as? PlaylistAddition,
@@ -3241,21 +3810,30 @@ struct IOSLibraryView: View {
             Button("取消", role: .cancel) { newLocalPlaylistName = "" }
         }
         .sheet(isPresented: $showGuestPlaylistSort) {
-            PlaylistSortView(platform: "guest", items: movedLocalRows.map { $0.sortItem() })
+            PlaylistSortView(
+                platform: "guest",
+                items: sortItems(for: movedLocalRows),
+                onDelete: { try await deleteSortedPlaylist($0) }
+            )
         }
         .sheet(isPresented: $showQQPlaylistSort) {
             PlaylistSortView(
                 platform: "qq",
-                items: createdRows(isQQ: true).map { $0.sortItem(ownSource: ownCreatedPlatformSource) },
-                onCreate: { showQQPlaylistSort = false; showNewPlaylist = true }
+                items: sortItems(for: createdRows(isQQ: true), ownSource: ownCreatedPlatformSource),
+                onCreate: { showQQPlaylistSort = false; showNewPlaylist = true },
+                onDelete: { try await deleteSortedPlaylist($0) }
             )
         }
         .sheet(isPresented: $showPlaylistSort) {
             PlaylistSortView(
                 platform: "netease",
-                items: createdRows(isQQ: false).map { $0.sortItem(ownSource: ownCreatedPlatformSource) },
-                onCreate: { showPlaylistSort = false; showNewPlaylist = true }
+                items: sortItems(for: createdRows(isQQ: false), ownSource: ownCreatedPlatformSource),
+                onCreate: { showPlaylistSort = false; showNewPlaylist = true },
+                onDelete: { try await deleteSortedPlaylist($0) }
             )
+        }
+        .sheet(isPresented: $showBigCoverSectionSort) {
+            bigCoverSectionSortSheet
         }
     }
 
@@ -3597,6 +4175,11 @@ struct IOSLibraryView: View {
 
     @ViewBuilder
     private var libraryProfileContent: some View {
+        libraryProfileContent(wrapBio: false)
+    }
+
+    @ViewBuilder
+    private func libraryProfileContent(wrapBio: Bool) -> some View {
         SyncedLoginButtons()
             // 打开「我的」时补刷一次会员状态：登录那次若失败（网络抖动、
             // token 还没落盘），徽章会一直空着——和 Coda 的 refreshMemberships() 对齐。
@@ -3610,6 +4193,7 @@ struct IOSLibraryView: View {
                     HStack(spacing: 6) {
                         Text(profile.nickname)
                             .font(.headline)
+                            .lineLimit(1)
                         if !extraAuth.isLoggedIn && profile.vipType > 0 {
                             VIPBadge()
                         }
@@ -3622,7 +4206,8 @@ struct IOSLibraryView: View {
                         Text(bio)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(wrapBio ? nil : 1)
+                            .fixedSize(horizontal: false, vertical: wrapBio)
                     }
                 }
             }
@@ -3643,10 +4228,12 @@ struct IOSLibraryView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(qqAuth.nickname.isEmpty ? "QQ音乐用户" : qqAuth.nickname)
                         .font(.headline)
+                        .lineLimit(1)
                     Text(settings.displayedQQProfileBio(uin: qqAuth.uin, vipBadge: qqAuth.vipBadge))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(wrapBio ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: wrapBio)
                 }
             }
             .padding(.vertical, 4)
@@ -4161,9 +4748,870 @@ struct IOSLibraryView: View {
             }
         }
     }
+
+    // MARK: - 大图主页（参考图三段式排布：快捷入口 + 最近播放横滑大卡 + 自建/收藏歌单双列大图）
+
+    private struct BigCoverQuickEntry: Identifiable {
+        let id: String
+        let title: String
+        let icon: String
+        let tint: Color?
+        let destination: Destination?
+    }
+
+    private var isGuestLibrary: Bool {
+        !account.hasAuthCookie && !qqAuth.isLoggedIn && !extraAuth.isLoggedIn
+    }
+
+    private var isQQLibrary: Bool {
+        !account.hasAuthCookie && qqAuth.isLoggedIn
+    }
+
+    private var bigCoverQuickEntries: [BigCoverQuickEntry] {
+        let keys: [String]
+        if isGuestLibrary {
+            keys = libraryRowOrder.filter { $0 == "localPlaylists" || $0 == "downloads" }
+        } else if isQQLibrary {
+            keys = libraryRowOrder.filter { isQQLibraryRowVisible($0) && $0 != "recents" }
+        } else {
+            keys = libraryRowOrder.filter { isLibraryRowVisible($0) && $0 != "recents" }
+        }
+        return keys.compactMap { key in
+            switch key {
+            case "liked":
+                if isQQLibrary {
+                    guard let liked = qqAuth.likedPlaylist else { return nil }
+                    return BigCoverQuickEntry(id: key, title: "喜欢 \(liked.trackCount)", icon: "heart.fill",
+                                              tint: Theme.heartColor, destination: .createdQQPlaylist(liked))
+                } else {
+                    guard let liked = account.likedSongsPlaylist else { return nil }
+                    return BigCoverQuickEntry(id: key, title: "喜欢 \(liked.trackCount)", icon: "heart.fill",
+                                              tint: Theme.heartColor, destination: .playlist(liked.id))
+                }
+            case "localPlaylists":
+                let label = localShelfCount > 0 ? "本地 \(localShelfCount)" : "本地聚合"
+                return BigCoverQuickEntry(id: key, title: label, icon: "square.stack.3d.up.fill",
+                                          tint: nil, destination: .localPlaylists)
+            case "downloads":
+                let count = downloadManager.downloadedTracks.count
+                let label = count > 0 ? "下载 \(count)" : "我的下载"
+                return BigCoverQuickEntry(id: key, title: label, icon: "arrow.down.circle.fill",
+                                          tint: nil, destination: .downloaded)
+            case "collections":
+                return BigCoverQuickEntry(id: key, title: "收藏", icon: "star.fill",
+                                          tint: nil, destination: .collections)
+            case "daily":
+                if account.activePlatform == .qishui { return nil }
+                return BigCoverQuickEntry(id: key, title: "每日推荐", icon: "calendar",
+                                          tint: nil, destination: .daily)
+            case "cloud":
+                guard account.activePlatform == .netease || account.activePlatform == .kugou else { return nil }
+                return BigCoverQuickEntry(id: key, title: "云盘", icon: "icloud.fill",
+                                          tint: nil, destination: .cloud)
+            case "rank":
+                return BigCoverQuickEntry(id: key, title: "排行", icon: "chart.bar.xaxis",
+                                          tint: nil, destination: .listeningRank)
+            default:
+                return nil
+            }
+        }
+    }
+
+    private func loadBigCoverRecents() async {
+        let scope = account.offlineScope
+        let local = LocalPlayStatsStore.shared.recentSongs(accountScope: scope)
+        // 若已有同账号缓存的合并结果，直接使用，避免返回主页时先被本地列表覆盖再被远端覆盖造成四格封面顺序闪烁。
+        if let cached = BigCoverRecentsCache.tracks(for: scope), !cached.isEmpty {
+            if bigCoverRecentTracks.map(\.id) != cached.map(\.id) {
+                bigCoverRecentTracks = cached
+            }
+        } else if bigCoverRecentTracks.isEmpty {
+            let localTracks = local.map(\.song)
+            bigCoverRecentTracks = localTracks
+        }
+        guard !isGuestLibrary else {
+            let localTracks = local.map(\.song)
+            if bigCoverRecentTracks.map(\.id) != localTracks.map(\.id) {
+                bigCoverRecentTracks = localTracks
+            }
+            BigCoverRecentsCache.store(localTracks, for: scope)
+            return
+        }
+        let remote: [RecentPlay]
+        if isQQLibrary {
+            remote = await QQMusicAuth.shared.fetchRecentPlays()
+        } else {
+            remote = (try? await MusicAPI.recentSongs()) ?? []
+        }
+        guard !Task.isCancelled else { return }
+        let merged = LocalPlayStatsStore.mergeRecents(remote: remote, local: local).map(\.song)
+        BigCoverRecentsCache.store(merged, for: scope)
+        if bigCoverRecentTracks.map(\.id) != merged.map(\.id) {
+            bigCoverRecentTracks = merged
+        }
+    }
+
+    private func bigCoverCreatedPlatformGroups(_ rows: [LibraryCreatedRow]) -> [(platform: String, rows: [LibraryCreatedRow])] {
+        let activeName = isGuestLibrary ? "本地聚合" : account.activePlatform.displayName
+        func groupName(for row: LibraryCreatedRow) -> String {
+            switch row {
+            case .own, .ownQQ: return activeName
+            case .local, .allPlatformLiked: return "本地聚合"
+            case .other(let entry): return entry.platform.displayName
+            case .otherQQ: return MusicPlatform.qq.displayName
+            }
+        }
+        var order: [String] = []
+        var map: [String: [LibraryCreatedRow]] = [:]
+        for row in rows {
+            let name = groupName(for: row)
+            if map[name] == nil { order.append(name) }
+            map[name, default: []].append(row)
+        }
+        return order.compactMap { name in
+            guard let list = map[name], !list.isEmpty else { return nil }
+            return (platform: name, rows: list)
+        }
+    }
+
+    private struct BigCoverPlaylistSection: Identifiable {
+        enum Content {
+            case created([LibraryCreatedRow])
+            case collectedQQ([QQMusicAuth.PlaylistSummary])
+            case collectedNetease([PlaylistSummary])
+        }
+        let id: String
+        let title: String
+        let count: Int
+        let content: Content
+    }
+
+    private func orderedBigCoverSections() -> [BigCoverPlaylistSection] {
+        let createdRowsList: [LibraryCreatedRow] = {
+            if isGuestLibrary {
+                return PlaylistOrderStore.ordered(movedLocalRows, platform: "guest", key: \.key)
+            }
+            return orderedCreatedRows(isQQ: isQQLibrary)
+        }()
+        let activePlatformName = isGuestLibrary ? "本地聚合" : account.activePlatform.displayName
+        var sections: [BigCoverPlaylistSection] = []
+        if libraryShowsCreatedPlaylists {
+            let groups = bigCoverCreatedPlatformGroups(createdRowsList)
+            if groups.isEmpty {
+                sections.append(BigCoverPlaylistSection(
+                    id: "created:\(activePlatformName)",
+                    title: "自建歌单 · \(activePlatformName)",
+                    count: 0,
+                    content: .created([])
+                ))
+            } else {
+                for group in groups {
+                    sections.append(BigCoverPlaylistSection(
+                        id: "created:\(group.platform)",
+                        title: "自建歌单 · \(group.platform)",
+                        count: group.rows.count,
+                        content: .created(group.rows)
+                    ))
+                }
+            }
+        }
+        if libraryShowsCollectedPlaylists && !isGuestLibrary {
+            if isQQLibrary && !qqAuth.collectedPlaylists.isEmpty {
+                sections.append(BigCoverPlaylistSection(
+                    id: "collected:\(activePlatformName)",
+                    title: "收藏歌单 · \(activePlatformName)",
+                    count: qqAuth.collectedPlaylists.count,
+                    content: .collectedQQ(qqAuth.collectedPlaylists)
+                ))
+            } else if !isQQLibrary && !account.subscribedPlaylists.isEmpty {
+                sections.append(BigCoverPlaylistSection(
+                    id: "collected:\(activePlatformName)",
+                    title: "收藏歌单 · \(activePlatformName)",
+                    count: account.subscribedPlaylists.count,
+                    content: .collectedNetease(account.subscribedPlaylists)
+                ))
+            }
+        }
+        let savedOrder = bigCoverSectionOrder.split(separator: ",").map(String.init)
+        guard !savedOrder.isEmpty else { return sections }
+        func rank(_ id: String) -> Int {
+            savedOrder.firstIndex(of: id) ?? savedOrder.count + 1
+        }
+        return sections.enumerated().sorted { a, b in
+            let ra = rank(a.element.id), rb = rank(b.element.id)
+            return ra != rb ? ra < rb : a.offset < b.offset
+        }.map(\.element)
+    }
+
+    @ViewBuilder
+    private func bigCoverHeaderCard(quickEntries: [BigCoverQuickEntry], isLandscape: Bool, cardWidth: CGFloat) -> some View {
+        let content = Group {
+            if isLandscape && !quickEntries.isEmpty {
+                // 横屏按底栏播放控制条与歌词条 46:54 的比例分界：左 46% 个人资料（个性签名自动换行），右 54% 快捷图标
+                let leftWidth = max(200, floor(cardWidth * 0.46))
+                let rightWidth = max(140, cardWidth - leftWidth - 1)
+                HStack(alignment: .center, spacing: 0) {
+                    libraryProfileContent(wrapBio: true)
+                        .frame(width: leftWidth, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 0.5)
+                        .padding(.vertical, 12)
+                    bigCoverQuickRow(entries: quickEntries, availableWidth: rightWidth - 20)
+                        .frame(width: rightWidth)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(spacing: 0) {
+                    libraryProfileContent(wrapBio: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+
+                    if !quickEntries.isEmpty {
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.08))
+                            .frame(height: 0.5)
+                            .padding(.horizontal, 16)
+                        bigCoverQuickRow(entries: quickEntries, availableWidth: cardWidth - 20)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 10)
+                    }
+                }
+            }
+        }
+        if #available(iOS 26.0, *), libraryGlassOn {
+            content
+                .appGlassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
+        } else if libraryGlassOn {
+            content
+                .background { pre26GlassCardBackground }
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        } else {
+            content
+                .background(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground)))
+        }
+    }
+
+    @ViewBuilder
+    private func bigCoverLibrary(isLandscape: Bool, containerWidth: CGFloat) -> some View {
+        let sections = orderedBigCoverSections()
+        let quickEntries = bigCoverQuickEntries
+        let effectiveWidth = containerWidth > 0 ? containerWidth : UIScreen.main.bounds.width
+        // 横向展示两张半封面（与推荐页歌单口径一致）；横屏定宽 156pt
+        let shelfCardWidth: CGFloat = isLandscape
+            ? 156
+            : max(104, floor((effectiveWidth - 32 - 24) / 2.5))
+
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 22) {
+                // 顶部一体卡片：用户信息 + 圆形快捷入口共用一整块材质/大玻璃
+                bigCoverHeaderCard(quickEntries: quickEntries, isLandscape: isLandscape, cardWidth: max(280, effectiveWidth - 32))
+                    .padding(.horizontal, 16)
+
+                // 第二段：最近播放横滑大封面卡片
+                if libraryShowsRecents && (!isGuestLibrary || !bigCoverRecentTracks.isEmpty) {
+                    bigCoverRecentsSection
+                }
+
+                // 第三段：按平台分节的歌单横向滑动栏（每栏横向两张半封面，支持按平台上下排序）
+                ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(section.title)
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundStyle(.primary)
+                            Text("\(section.count)")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if index == 0 {
+                                Button {
+                                    showBigCoverSectionSort = true
+                                } label: {
+                                    Image(systemName: "arrow.up.arrow.down")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .accessibilityLabel("歌单排序")
+                                if !isGuestLibrary {
+                                    Button { showNewPlaylist = true } label: {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 18, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .accessibilityLabel("新建歌单")
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+
+                        switch section.content {
+                        case .created(let rows):
+                            if rows.isEmpty {
+                                Text("暂无自建歌单")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 20)
+                            } else {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    LazyHStack(alignment: .top, spacing: 12) {
+                                        ForEach(rows) { row in
+                                            bigCoverCreatedCard(row, cardWidth: shelfCardWidth)
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                }
+                            }
+                        case .collectedQQ(let playlists):
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 12) {
+                                    ForEach(playlists) { playlist in
+                                        bigCoverPlaylistTile(
+                                            title: playlist.name,
+                                            subtitle: "\(playlist.trackCount) 首",
+                                            coverURL: URL(string: playlist.coverURL),
+                                            destination: .createdQQPlaylist(playlist),
+                                            cardWidth: shelfCardWidth
+                                        )
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        case .collectedNetease(let playlists):
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 12) {
+                                    ForEach(playlists) { playlist in
+                                        bigCoverPlaylistTile(
+                                            title: playlist.name,
+                                            subtitle: "\(playlist.trackCount) 首",
+                                            coverURL: playlist.coverURL?.resizedImageURL(360),
+                                            destination: .playlist(playlist.id),
+                                            cardWidth: shelfCardWidth
+                                        )
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        }
+                    }
+                }
+
+                PlayerClearanceSpacer()
+            }
+            .padding(.top, 8)
+        }
+        .background(libraryGlassOn ? Color.clear : Color(uiColor: .systemGroupedBackground))
+        .modifier(IOS16TransparentWallpaperNavBarModifier(enabled: libraryGlassOn))
+    }
+
+    @ViewBuilder
+    private var bigCoverSectionSortSheet: some View {
+        let current = orderedBigCoverSections()
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(Array(current.enumerated()), id: \.element.id) { idx, sec in
+                        HStack(spacing: 12) {
+                            Text("\(idx + 1)")
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sec.title)
+                                    .font(.body)
+                                Text("\(sec.count) 个歌单")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                guard idx > 0 else { return }
+                                var ids = current.map(\.id)
+                                ids.swapAt(idx, idx - 1)
+                                bigCoverSectionOrder = ids.joined(separator: ",")
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .foregroundStyle(idx > 0 ? Color.accentColor : Color.secondary.opacity(0.3))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(idx == 0)
+                            Button {
+                                guard idx + 1 < current.count else { return }
+                                var ids = current.map(\.id)
+                                ids.swapAt(idx, idx + 1)
+                                bigCoverSectionOrder = ids.joined(separator: ",")
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .foregroundStyle(idx + 1 < current.count ? Color.accentColor : Color.secondary.opacity(0.3))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(idx + 1 >= current.count)
+                        }
+                    }
+                    .onMove { from, to in
+                        var ids = current.map(\.id)
+                        ids.move(fromOffsets: from, toOffset: to)
+                        bigCoverSectionOrder = ids.joined(separator: ",")
+                    }
+                } footer: {
+                    Text("按平台调整大图主页歌单分类的上下顺序（含本地聚合），仅影响本机展示。")
+                }
+                Section {
+                    Button("恢复默认顺序") {
+                        bigCoverSectionOrder = ""
+                    }
+                }
+            }
+            .navigationTitle("歌单排序")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showBigCoverSectionSort = false }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bigCoverQuickRow(entries: [BigCoverQuickEntry], availableWidth: CGFloat = 0) -> some View {
+        let count = entries.count
+        let baseDiameter: CGFloat = {
+            switch count {
+            case 1: return 54
+            case 2: return 54
+            case 3: return 52
+            case 4: return 48
+            case 5: return 44
+            case 6: return 40
+            default: return 38
+            }
+        }()
+        let maxFit = availableWidth > 0 && count > 0
+            ? floor((availableWidth - CGFloat(max(count - 1, 0)) * 6) / CGFloat(count))
+            : baseDiameter
+        let diameter = max(32, min(baseDiameter, maxFit))
+        let iconSize = max(15, round(diameter * 0.44))
+
+        if count == 1, let entry = entries.first {
+            HStack {
+                Spacer()
+                bigCoverQuickCircle(entry: entry, diameter: diameter, iconSize: iconSize)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+        } else {
+            HStack(spacing: 0) {
+                ForEach(entries) { entry in
+                    bigCoverQuickCircle(entry: entry, diameter: diameter, iconSize: iconSize)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func bigCoverQuickCircle(entry: BigCoverQuickEntry, diameter: CGFloat, iconSize: CGFloat) -> some View {
+        Button {
+            if let dest = entry.destination {
+                AppTouchFeedback.perform()
+                openDestination(dest)
+            }
+        } label: {
+            Image(systemName: entry.icon)
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(entry.tint ?? .primary)
+                .frame(width: diameter, height: diameter)
+                .background(Circle().fill(Color.primary.opacity(libraryGlassOn ? 0.08 : 0.06)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel(entry.title)
+    }
+
+    private struct BigCoverRecentPlaylistCard: Identifiable {
+        let id: String
+        let title: String
+        let trackCount: Int
+        let coverURL: URL?
+        let destination: Destination
+        let isPinkHeartFallback: Bool
+    }
+
+    private func bigCoverRecentPlaylistCards() -> [BigCoverRecentPlaylistCard] {
+        var result: [BigCoverRecentPlaylistCard] = []
+        var seen = Set<String>()
+        func appendCard(_ card: BigCoverRecentPlaylistCard) {
+            guard !seen.contains(card.id) else { return }
+            seen.insert(card.id)
+            result.append(card)
+        }
+        // 1. 我喜欢的音乐优先排在「已播歌曲」之后
+        if isQQLibrary, let liked = qqAuth.likedPlaylist {
+            appendCard(BigCoverRecentPlaylistCard(
+                id: "qq:\(liked.id)",
+                title: liked.name.isEmpty ? "我喜欢的音乐" : liked.name,
+                trackCount: liked.trackCount,
+                coverURL: URL(string: liked.coverURL),
+                destination: .createdQQPlaylist(liked),
+                isPinkHeartFallback: true
+            ))
+        } else if let liked = account.likedSongsPlaylist {
+            appendCard(BigCoverRecentPlaylistCard(
+                id: "self:\(liked.id)",
+                title: liked.name.isEmpty ? "我喜欢的音乐" : liked.name,
+                trackCount: liked.trackCount,
+                coverURL: liked.coverURL?.resizedImageURL(240),
+                destination: .playlist(liked.id),
+                isPinkHeartFallback: true
+            ))
+        }
+        // 2. 按当前平台/歌单顺序追加自建与收藏歌单
+        let sections = orderedBigCoverSections()
+        for sec in sections {
+            switch sec.content {
+            case .created(let rows):
+                for row in rows {
+                    let item = row.sortItem(ownSource: ownCreatedPlatformSource)
+                    let dest: Destination
+                    let url: URL?
+                    let pink: Bool
+                    switch row {
+                    case .allPlatformLiked:
+                        dest = .allPlatformLiked; url = allLikedModel.rowCoverURL; pink = true
+                    case .local(let p):
+                        dest = .localPlaylist(p.id); url = p.coverURL; pink = false
+                    case .own(let p):
+                        dest = .createdPlaylist(p.id); url = p.coverURL?.resizedImageURL(240); pink = false
+                    case .other(let e):
+                        dest = .otherCreatedPlaylist(e); url = e.playlist.coverURL?.resizedImageURL(240); pink = false
+                    case .ownQQ(let p):
+                        dest = .createdQQPlaylist(p); url = URL(string: p.coverURL); pink = false
+                    case .otherQQ(let q):
+                        dest = .createdQQSavedPlaylist(q); url = URL(string: q.playlist.coverURL); pink = false
+                    }
+                    appendCard(BigCoverRecentPlaylistCard(
+                        id: row.key, title: item.name, trackCount: item.trackCount,
+                        coverURL: url, destination: dest, isPinkHeartFallback: pink
+                    ))
+                }
+            case .collectedQQ(let playlists):
+                for p in playlists {
+                    appendCard(BigCoverRecentPlaylistCard(
+                        id: "qq-col:\(p.id)", title: p.name, trackCount: p.trackCount,
+                        coverURL: URL(string: p.coverURL), destination: .createdQQPlaylist(p), isPinkHeartFallback: false
+                    ))
+                }
+            case .collectedNetease(let playlists):
+                for p in playlists {
+                    appendCard(BigCoverRecentPlaylistCard(
+                        id: "ne-col:\(p.id)", title: p.name, trackCount: p.trackCount,
+                        coverURL: p.coverURL?.resizedImageURL(240), destination: .playlist(p.id), isPinkHeartFallback: false
+                    ))
+                }
+            }
+            if result.count >= 12 { break }
+        }
+        return Array(result.prefix(12))
+    }
+
+    @ViewBuilder
+    private var bigCoverRecentsSection: some View {
+        let playlistCards = bigCoverRecentPlaylistCards()
+        VStack(alignment: .leading, spacing: 12) {
+            Button {
+                AppTouchFeedback.perform()
+                openDestination(.recents)
+            } label: {
+                HStack {
+                    Text("最近播放")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    // 卡片 1：「已播歌曲」始终在最前面（四格封面平滑淡入切换，不闪烁）
+                    Button {
+                        AppTouchFeedback.perform()
+                        openDestination(.recents)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            bigCoverRecentMosaic
+                                .frame(width: 116, height: 116)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(alignment: .bottomTrailing) {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                                        .padding(8)
+                                }
+                            Text("已播歌曲")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("\(bigCoverRecentTracks.count) 首")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(width: 116, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+
+                    // 后续卡片：按顺序排列歌单，下方显示歌单名与曲目数
+                    ForEach(playlistCards) { card in
+                        Button {
+                            AppTouchFeedback.perform()
+                            openDestination(card.destination)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Group {
+                                    if let coverURL = card.coverURL {
+                                        CachedAsyncImage(url: coverURL, animated: false)
+                                    } else if card.isPinkHeartFallback {
+                                        ZStack {
+                                            Color.pink.opacity(0.32)
+                                            Image(systemName: "heart.fill")
+                                                .font(.system(size: 46))
+                                                .foregroundStyle(.white)
+                                        }
+                                    } else {
+                                        ZStack {
+                                            Color.secondary.opacity(0.14)
+                                            Image(systemName: "music.note.list")
+                                                .font(.system(size: 32))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .frame(width: 116, height: 116)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(alignment: .bottomTrailing) {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                                        .padding(8)
+                                }
+                                Text(card.title)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(card.trackCount > 0 ? "\(card.trackCount) 首" : "本地聚合")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 116, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bigCoverRecentMosaic: some View {
+        let covers: [URL] = {
+            var seen = Set<URL>()
+            var result: [URL] = []
+            for track in bigCoverRecentTracks {
+                guard let url = track.album.picUrl?.resizedImageURL(180), !seen.contains(url) else { continue }
+                seen.insert(url)
+                result.append(url)
+                if result.count == 4 { break }
+            }
+            return result
+        }()
+        if covers.count >= 4 {
+            VStack(spacing: 1) {
+                HStack(spacing: 1) {
+                    SmoothMosaicCoverTile(url: covers[0])
+                    SmoothMosaicCoverTile(url: covers[1])
+                }
+                HStack(spacing: 1) {
+                    SmoothMosaicCoverTile(url: covers[2])
+                    SmoothMosaicCoverTile(url: covers[3])
+                }
+            }
+        } else if let first = covers.first {
+            SmoothMosaicCoverTile(url: first)
+        } else {
+            ZStack {
+                Color.secondary.opacity(0.16)
+                Image(systemName: "clock.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bigCoverCreatedCard(_ row: LibraryCreatedRow, cardWidth: CGFloat) -> some View {
+        let item = row.sortItem(ownSource: ownCreatedPlatformSource)
+        let subtitle: String = {
+            if let custom = item.subtitle, !custom.isEmpty { return custom }
+            return "\(item.trackCount) 首"
+        }()
+        switch row {
+        case .allPlatformLiked:
+            bigCoverPlaylistTile(title: "全平台收藏", subtitle: "本地聚合 · 自动汇总",
+                                 coverURL: allLikedModel.rowCoverURL, destination: .allPlatformLiked,
+                                 cardWidth: cardWidth, isPinkHeartFallback: true)
+        case .local(let playlist):
+            bigCoverPlaylistTile(title: playlist.name, subtitle: subtitle,
+                                 coverURL: playlist.coverURL, destination: .localPlaylist(playlist.id),
+                                 cardWidth: cardWidth)
+                .modifier(LocalPlaylistDeletionMenu(playlist: playlist))
+        case .own(let playlist):
+            bigCoverPlaylistTile(title: playlist.name, subtitle: subtitle,
+                                 coverURL: playlist.coverURL?.resizedImageURL(360), destination: .createdPlaylist(playlist.id),
+                                 cardWidth: cardWidth)
+        case .other(let entry):
+            bigCoverPlaylistTile(title: entry.playlist.name, subtitle: subtitle,
+                                 coverURL: entry.playlist.coverURL?.resizedImageURL(360), destination: .otherCreatedPlaylist(entry),
+                                 cardWidth: cardWidth)
+        case .ownQQ(let playlist):
+            bigCoverPlaylistTile(title: playlist.name, subtitle: subtitle,
+                                 coverURL: URL(string: playlist.coverURL), destination: .createdQQPlaylist(playlist),
+                                 cardWidth: cardWidth)
+        case .otherQQ(let qrow):
+            bigCoverPlaylistTile(title: qrow.playlist.name, subtitle: subtitle,
+                                 coverURL: URL(string: qrow.playlist.coverURL), destination: .createdQQSavedPlaylist(qrow),
+                                 cardWidth: cardWidth)
+        }
+    }
+
+    private func bigCoverPlaylistTile(
+        title: String,
+        subtitle: String,
+        coverURL: URL?,
+        destination: Destination,
+        cardWidth: CGFloat,
+        isPinkHeartFallback: Bool = false
+    ) -> some View {
+        Button {
+            AppTouchFeedback.perform()
+            openDestination(destination)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Color.clear
+                    .frame(width: cardWidth, height: cardWidth)
+                    .overlay {
+                        if let coverURL {
+                            CachedAsyncImage(url: coverURL, animated: false)
+                        } else if isPinkHeartFallback {
+                            ZStack {
+                                Color.pink.opacity(0.28)
+                                Image(systemName: "heart.fill")
+                                    .font(.system(size: 38))
+                                    .foregroundStyle(.white)
+                            }
+                        } else {
+                            ZStack {
+                                Color.secondary.opacity(0.14)
+                                Image(systemName: "music.note.list")
+                                    .font(.system(size: 32))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                            .padding(8)
+                    }
+                    .playlistPreloadBreathing(for: destination)
+
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(width: cardWidth, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 /// 仅作用于 iOS 16：开启玻璃/壁纸时隐藏滚动后的导航栏纯白底色，让壁纸自然贯通到顶部状态栏。
+@MainActor
+private enum BigCoverRecentsCache {
+    private static var byScope: [String: [Track]] = [:]
+    static func tracks(for scope: String?) -> [Track]? { scope.flatMap { byScope[$0] } }
+    static func store(_ tracks: [Track], for scope: String?) {
+        guard let scope else { return }
+        byScope[scope] = tracks
+    }
+}
+
+private struct SmoothMosaicCoverTile: View {
+    let url: URL?
+    @State private var currentImage: UIImage?
+    @State private var loadedURL: URL?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            Color.secondary.opacity(0.12)
+            if let img = currentImage ?? url.flatMap({ ImageCache.shared.cachedPreview(for: $0) }) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .id(ObjectIdentifier(img))
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .task(id: url) {
+            guard let url, url != loadedURL else { return }
+            if currentImage == nil, let preview = ImageCache.shared.cachedPreview(for: url) {
+                currentImage = preview
+                loadedURL = url
+            }
+            if let loaded = await ImageCache.shared.image(for: url), !Task.isCancelled {
+                loadedURL = url
+                if loaded !== currentImage {
+                    let shouldAnimate = currentImage != nil && !reduceMotion
+                    if shouldAnimate {
+                        withAnimation(.easeInOut(duration: 0.35)) { currentImage = loaded }
+                    } else {
+                        currentImage = loaded
+                    }
+                }
+            }
+        }
+    }
+}
+
 private struct IOS16TransparentWallpaperNavBarModifier: ViewModifier {
     let enabled: Bool
 
@@ -4441,7 +5889,14 @@ private struct LyricStripPill: View {
 
     /// 安卓 `lyricPlan`：逐字有的按词折排、没有的按字折排；
     /// 每排记自己的开始时间，拆成几排就按几个时间点上移。
-    private static func plan(lines: [LyricLine], maxWidth: CGFloat, font: PlatformFont) -> [Row] {
+    static func captionSegments(_ line: LyricLine, next: TimeInterval?, width: CGFloat,
+                                size: CGFloat) -> [(start: TimeInterval, text: String)] {
+        plan(lines: [line], maxWidth: width, font: .systemFont(ofSize: size, weight: .semibold),
+             followingTime: next ?? line.end).map { ($0.start, $0.text) }
+    }
+
+    private static func plan(lines: [LyricLine], maxWidth: CGFloat, font: PlatformFont,
+                             followingTime: TimeInterval? = nil) -> [Row] {
         guard !lines.isEmpty else { return [] }
         var rows: [Row] = []
         for (n, line) in lines.enumerated() {
@@ -4478,7 +5933,7 @@ private struct LyricStripPill: View {
                 // 详情页对没有逐字时间的行是按字数线性擦亮的，
                 // 所以每排也要按「这排第一个字在一整句里的位置」取时间，
                 // 而不是把时长按排数均分 —— 否则字对不上。
-                let span = max(1, (next?.time ?? line.time + 4000) - line.time)
+                let span = max(1, (next?.time ?? followingTime ?? line.time + 4000) - line.time)
                 let total = max(1, line.text.count)
                 for (offset, chunk) in chunks.enumerated() {
                     let start = line.time + span * Double(starts[offset]) / Double(total)
@@ -4697,9 +6152,11 @@ private struct IOS16LibraryLayoutSizeKey: PreferenceKey {
     }
 }
 
-private struct IOS16LargeTitleRootModifier: ViewModifier {
+struct IOS16LargeTitleRootModifier: ViewModifier {
+    var enabled: Bool = true
+
     func body(content: Content) -> some View {
-        if #unavailable(iOS 17.0) {
+        if #unavailable(iOS 17.0), enabled {
             content
                 .navigationBarTitleDisplayMode(.large)
                 .background(IOS16LargeTitleRootEnforcer().allowsHitTesting(false))

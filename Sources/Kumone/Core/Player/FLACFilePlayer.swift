@@ -17,6 +17,7 @@ final class FLACFilePlayer {
     #if os(iOS)
     private let eqNode = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.bandCount)
     private var eqCancellables: Set<AnyCancellable> = []
+    private var engineConfigObserver: NSObjectProtocol?
     #endif
     private var file: AVAudioFile?
     private var streamSession: FLACStreamSession?
@@ -25,6 +26,10 @@ final class FLACFilePlayer {
     private var scheduleToken = UUID()
     private var startedAtFrame: AVAudioFramePosition = 0
     private var sampleRate: Double = 0
+    #if os(iOS)
+    var sourceSampleRate: Double { sampleRate }
+    var onPlayingFormat: ((Double) -> Void)?
+    #endif
     private var streamDuration: TimeInterval = 0
     private var pausedPosition: TimeInterval = 0
     private var volume: Float = 1
@@ -72,8 +77,47 @@ final class FLACFilePlayer {
             .dropFirst()
             .sink { [weak self] _ in self?.applySoundEffects() }
             .store(in: &eqCancellables)
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleEngineConfigurationChange()
+            }
+        }
         #endif
     }
+
+    deinit {
+        #if os(iOS)
+        if let engineConfigObserver {
+            NotificationCenter.default.removeObserver(engineConfigObserver)
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    /// 音频会话激活、采样率切换（如 44.1kHz ↔ 48/96kHz 自定义 FLAC）或输出路由变化时，
+    /// 系统会暂停 AVAudioEngine；若仍在播放态则自动重启引擎并恢复音量，避免进度走但无声。
+    private func handleEngineConfigurationChange() {
+        guard isLoaded, isPlaying else { return }
+        engine.mainMixerNode.outputVolume = volume
+        if !engine.isRunning {
+            engine.prepare()
+            try? engine.start()
+        }
+        if file != nil {
+            if !node.isPlaying {
+                if !hasScheduledSegment { scheduleFile(at: pausedPosition) }
+                node.play()
+            }
+        } else if sampleRate > 0, queuedStreamBuffers > 0, !node.isPlaying {
+            node.play()
+            hasStartedStreamNode = true
+        }
+    }
+    #endif
 
     #if os(iOS)
     private func configureEqualizerBands() {
@@ -112,6 +156,7 @@ final class FLACFilePlayer {
         let format = file.processingFormat
         sampleRate = format.sampleRate
         #if os(iOS)
+        if autoplay { onPlayingFormat?(sampleRate) }
         engine.connect(node, to: eqNode, format: format)
         engine.connect(eqNode, to: engine.mainMixerNode, format: format)
         if attachesFlowOnLoad { AudioSpectrum.shared.attachFlow(to: eqNode) }
@@ -214,7 +259,11 @@ final class FLACFilePlayer {
         guard isLoaded else { return }
         isPlaying = true
         if file != nil {
-            if !engine.isRunning { try? engine.start() }
+            engine.mainMixerNode.outputVolume = volume
+            if !engine.isRunning {
+                engine.prepare()
+                try? engine.start()
+            }
             if !node.isPlaying {
                 if !hasScheduledSegment {
                     scheduleFile(at: pausedPosition)
@@ -225,7 +274,11 @@ final class FLACFilePlayer {
             return
         }
         if sampleRate > 0 {
-            if !engine.isRunning { try? engine.start() }
+            engine.mainMixerNode.outputVolume = volume
+            if !engine.isRunning {
+                engine.prepare()
+                try? engine.start()
+            }
             if queuedStreamBuffers > 0 && !node.isPlaying {
                 node.play()
                 hasStartedStreamNode = true
@@ -387,6 +440,7 @@ final class FLACFilePlayer {
 
         if engine.isRunning { engine.stop() }
         #if os(iOS)
+        if isPlaying { onPlayingFormat?(sampleRate) }
         engine.connect(node, to: eqNode, format: format)
         engine.connect(eqNode, to: engine.mainMixerNode, format: format)
         if attachesFlowOnLoad { AudioSpectrum.shared.attachFlow(to: eqNode) }

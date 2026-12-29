@@ -39,7 +39,6 @@ struct PlaylistDetailView: View {
     /// 歌单多选：和安卓端一样的「选择」模式。
     @State private var isSelecting = false
     @State private var selectedIDs: Set<Int> = []
-    @State private var addSelectionToPlaylist = false
     /// 竖屏经典封面的歌单操作按钮：只保存被关掉的按钮，新按钮和旧用户默认全部显示。
     @AppStorage("playlistActionHidden") private var hiddenPlaylistActionIDs = ""
     @State private var showPlaylistActionSettings = false
@@ -356,6 +355,7 @@ struct PlaylistDetailView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .playlistEdgeBackOnIOS16()
         .toolbarBackground(gradientStyle != nil ? .hidden : .automatic, for: .navigationBar)
         .progressiveTopBarInLandscape()
         .background(Platform.windowBackgroundColor.ignoresSafeArea())
@@ -494,6 +494,7 @@ struct PlaylistDetailView: View {
             width: width, rowsProvideClearance: true, landscapeLeftWidth: landscapeLeftWidth, coverURL: detail.coverImgUrl?.resizedImageURL(1200),
             style: style,
             portraitSquareCover: true,
+            pinsTools: isSelecting,
             coverFlowItems: style == .coverFlow ? playable.enumerated().map { index, track in
                 CoverFlowStripItem(id: String(track.id),
                                    coverURL: track.album.picUrl?.resizedImageURL(768),
@@ -503,7 +504,7 @@ struct PlaylistDetailView: View {
             coverFlowOpen: { index in
                 let tracks = playable
                 guard tracks.indices.contains(index) else { return }
-                player.play(tracks: tracks, source: .playlist(playlistID),
+                player.play(tracks: tracks, source: .playlist(playlistID), origin: queueOrigin,
                             startAt: tracks[index],
                             context: .playlist(id: playlistID, name: detail.name))
             },
@@ -521,7 +522,7 @@ struct PlaylistDetailView: View {
             description: detail.description,
             editDescription: isOwnPlaylist ? { showFullDescription = true } : nil,
             isFavorite: detail.subscribed, canPlay: !playable.isEmpty,
-            play: { player.play(tracks: playable, source: .playlist(playlistID), context: .playlist(id: playlistID, name: detail.name)) },
+            play: { player.play(tracks: playable, source: .playlist(playlistID), origin: queueOrigin, context: .playlist(id: playlistID, name: detail.name)) },
             favorite: !isOwnPlaylist && canUseCurrentAccount && account.isLoggedIn ? { toggleSubscribe(detail) } : nil,
             shuffle: { playShuffled(detail) },
             search: search,
@@ -575,8 +576,7 @@ struct PlaylistDetailView: View {
                     playlistHero
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
-                    pinnedActionBar
-                        .padding(.horizontal, 16)
+                    if !isSelecting { pinnedActionBar.padding(.horizontal, 16) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, Theme.Layout.playerChromeClearance)
@@ -592,6 +592,9 @@ struct PlaylistDetailView: View {
                     .padding(.top, 12)
                     .padding(.bottom, Theme.Layout.playerChromeClearance)
             }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if isSelecting { pinnedActionBar }
+            }
             .scrollIndicators(.hidden)
         }
     }
@@ -606,6 +609,14 @@ struct PlaylistDetailView: View {
         return clearance
     }
     #endif
+
+    private var queueOrigin: QueuePlaylistOrigin? {
+        guard let detail = model.detail else { return nil }
+        let platform = otherOwner?.platform ?? sourcePlatform ?? account.activePlatform
+        return QueuePlaylistOrigin(platform: platform.displayName, name: isLikedList ? "我喜欢的音乐" : detail.name,
+            target: .playlist(playlistID, platform, chart: isToplist, radar: recommendationContext == .radar,
+                              liked: isLikedList, owner: otherOwner))
+    }
 
     private var isToplist: Bool {
         openedFromChart || !(model.detail?.toplistType ?? "").isEmpty || MusicAPI.knownToplistIDs.contains(playlistID)
@@ -624,7 +635,7 @@ struct PlaylistDetailView: View {
             tracks: tracks,
             showRank: isToplist,
             privileges: model.privileges,
-            source: .playlist(playlistID),
+            source: .playlist(playlistID), origin: queueOrigin,
             context: model.detail.map { .playlist(id: playlistID, name: $0.name) },
             removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
             onRemoved: { track in Task { await model.remove(track) } },
@@ -636,6 +647,13 @@ struct PlaylistDetailView: View {
             // A search result plays the whole playlist from that song.
             queue: model.orderedTracks
         )
+        #if os(iOS)
+        .environment(\.editPlaylistTracks, {
+            guard !isSelecting else { return }
+            selectedIDs = []
+            isSelecting = true
+        })
+        #endif
         .environment(\.savedRemovals) { track in
             guard let owner = otherOwner else { return [] }
             return [SavedRemoval(platform: owner.platform, accountID: owner.accountID,
@@ -662,7 +680,7 @@ struct PlaylistDetailView: View {
     @ViewBuilder
     private var pinnedActionBar: some View {
         #if os(iOS)
-        if isCompact, !isSearchActive, model.loadedScope == account.offlineScope, let detail = model.detail {
+        if ((isCompact && !isSearchActive) || isSelecting), model.loadedScope == account.offlineScope, let detail = model.detail {
             compactActionBar(detail)
                 .padding(.horizontal, 16)
                 // 横屏时和顶部信息一样只用左半区；外面那层 maxWidth 仍然拉满，
@@ -670,7 +688,7 @@ struct PlaylistDetailView: View {
                 .frame(maxWidth: heroMaxWidth, alignment: .leading)
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                // 吸顶条自己不再铺底：横屏的底由系统导航栏提供，这里只留按钮本身。
+                .background { if isSelecting { Rectangle().fill(.regularMaterial) } }
         }
         #endif
     }
@@ -1016,7 +1034,7 @@ struct PlaylistDetailView: View {
             HStack(spacing: 10) {
                 collectionFavorite(detail)
                 Button {
-                    player.play(tracks: playable, source: .playlist(playlistID),
+                    player.play(tracks: playable, source: .playlist(playlistID), origin: queueOrigin,
                                 context: model.detail.map { .playlist(id: playlistID, name: $0.name) })
                 } label: {
                     HStack(spacing: 6) {
@@ -1034,7 +1052,7 @@ struct PlaylistDetailView: View {
                 }
                 .buttonStyle(.pressable)
                 .disabled(playable.isEmpty)
-                .dualPlaylistMenu { PlayerService.shared.play(tracks: playable, source: .playlist(playlistID), context: .playlist(id: playlistID, name: detail.name)) }
+                .dualPlaylistMenu { PlayerService.shared.play(tracks: playable, source: .playlist(playlistID), origin: queueOrigin, context: .playlist(id: playlistID, name: detail.name)) }
 
                 if isPlaylistActionVisible("shuffle") {
                     shuffleButton(detail)
@@ -1132,7 +1150,11 @@ struct PlaylistDetailView: View {
 
                 Spacer(minLength: 4)
 
+                #if os(iOS)
+                if !isSelecting { actionRow(detail) }
+                #else
                 actionRow(detail)
+                #endif
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1161,7 +1183,7 @@ struct PlaylistDetailView: View {
             collectionFavorite(detail)
             #endif
             Button {
-                player.play(tracks: playable, source: .playlist(playlistID),
+                player.play(tracks: playable, source: .playlist(playlistID), origin: queueOrigin,
                             context: .playlist(id: playlistID, name: detail.name))
             } label: {
                 Label("播放全部", systemImage: "play.fill")
@@ -1174,7 +1196,7 @@ struct PlaylistDetailView: View {
             }
             .buttonStyle(.pressable)
             .disabled(playable.isEmpty)
-            .dualPlaylistMenu { PlayerService.shared.play(tracks: playable, source: .playlist(playlistID), context: .playlist(id: playlistID, name: detail.name)) }
+            .dualPlaylistMenu { PlayerService.shared.play(tracks: playable, source: .playlist(playlistID), origin: queueOrigin, context: .playlist(id: playlistID, name: detail.name)) }
 
             #if os(iOS)
             if isPlaylistActionVisible("shuffle") {
@@ -1254,7 +1276,7 @@ struct PlaylistDetailView: View {
                     ToastCenter.shared.show(String(localized: "心动模式暂时不可用"))
                     return
                 }
-                player.play(tracks: tracks, source: .playlist(playlistID), context: .heartbeat)
+                player.play(tracks: tracks, source: .playlist(playlistID), origin: queueOrigin, context: .heartbeat)
                 ToastCenter.shared.show(String(localized: "已开启心动模式"))
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)
@@ -1311,7 +1333,7 @@ struct PlaylistDetailView: View {
     }
 
     private func playShuffled(_ detail: PlaylistDetail) {
-        player.playShuffled(tracks: playable, source: .playlist(playlistID),
+        player.playShuffled(tracks: playable, source: .playlist(playlistID), origin: queueOrigin,
                             context: .playlist(id: playlistID, name: detail.name))
     }
 
@@ -1340,49 +1362,10 @@ struct PlaylistDetailView: View {
         .accessibilityIdentifier("playlist-select-toggle")
     }
 
-    private func selectionAction(_ symbol: String, _ label: String,
-                                 enabled: Bool = true,
-                                 action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 17))
-                .frame(width: 38, height: 38)
-                .background(.primary.opacity(0.06), in: Circle())
-                .opacity(enabled ? 1 : 0.35)
-        }
-        .buttonStyle(.pressable)
-        .disabled(!enabled)
-        .accessibilityLabel(label)
-        .accessibilityIdentifier("playlist-select-\(label)")
-    }
-
     private func selectionBar(_ detail: PlaylistDetail) -> some View {
-        HStack(spacing: 10) {
-            Text("已选 \(selectedIDs.count) 首")
-                .font(.system(size: 13, weight: .medium))
-                .lineLimit(1)
-                .accessibilityIdentifier("playlist-select-count")
-            Spacer(minLength: 0)
-            selectionAction("checkmark.circle", "全选") { toggleSelectAll() }
-            selectionAction("arrow.down.circle", "下载所选", enabled: !selectedIDs.isEmpty) { downloadSelection(detail) }
-            selectionAction("heart", "收藏所选", enabled: !selectedIDs.isEmpty) { likeSelection() }
-            selectionAction("text.badge.plus", "添加到歌单", enabled: !selectedIDs.isEmpty) {
-                addSelectionToPlaylist = true
-            }
-            Button("完成") {
-                withAnimation(AppAnimation.standard) {
-                    isSelecting = false
-                    selectedIDs = []
-                }
-            }
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(Theme.accent)
-            .accessibilityIdentifier("playlist-select-done")
-        }
-        .padding(.vertical, 2)
-        .addToPlaylistPicker(isPresented: $addSelectionToPlaylist) {
-            AddToPlaylistSheet(tracks: selectedTrackList)
-        }
+        PlaylistSelectionBar(isSelecting: $isSelecting, selectedIDs: $selectedIDs,
+                             selectedTrackList: { selectedTrackList }, toggleSelectAll: toggleSelectAll,
+                             downloadSelection: { downloadSelection(detail) }, likeSelection: likeSelection)
     }
 
     private var selectedTrackList: [Track] {

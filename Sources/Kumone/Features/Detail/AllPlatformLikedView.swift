@@ -311,6 +311,7 @@ struct AllPlatformLikedView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showAccountPicker = false
     @State private var showSearch = false
+    @State private var resultsFocused = false
     @State private var searchText = ""
     @AppStorage("allLikedInCreated") private var allLikedInCreated = false
     @AppStorage("libraryShowsCreatedPlaylists") private var libraryShowsCreatedPlaylists = true
@@ -409,13 +410,17 @@ struct AllPlatformLikedView: View {
                             rowsContent
                         }
                     } else if showSearch {
-                        LocalPlaylistSearchResults(text: $searchText, presented: $showSearch, hint: "搜索歌曲 / 歌手 / 专辑") {
+                        LocalPlaylistSearchResults(text: $searchText, presented: $showSearch, focused: $resultsFocused, hint: "搜索歌曲 / 歌手 / 专辑") {
                             rowsContent
                         }
                     } else {
                         classicContent
                     }
                 }
+                .onChange(of: showSearch) { visible in
+                    resultsFocused = visible && gradientStyle == nil
+                }
+                .onChange(of: gradientStyle) { _ in resultsFocused = false }
                 .navigationTitle(gradientStyle == nil && !showSearch ? String(localized: "全平台收藏") : "")
                 .toolbar {
                     if gradientStyle != nil && leftWidth == nil {
@@ -454,6 +459,7 @@ struct AllPlatformLikedView: View {
                 }
             }
         }
+        .playlistEdgeBackOnIOS16()
         .background(InteractivePopGestureEnabler().frame(width: 0, height: 0))
         #endif
         .task { model.load() }
@@ -584,7 +590,7 @@ struct AllPlatformLikedView: View {
             } else {
                 TrackListView(
                     tracks: filteredTracks,
-                    source: .none,
+                    source: .none, origin: queueOrigin,
                     context: .playlist(id: 0, name: "全平台收藏")
                 )
                 .environment(\.savedRemovals) { track in
@@ -739,22 +745,26 @@ struct AllPlatformLikedView: View {
         }
     }
 
+    private var queueOrigin: QueuePlaylistOrigin {
+        QueuePlaylistOrigin(platform: selectedAccount?.platform.displayName ?? "本地聚合", name: "全平台收藏", target: .liked)
+    }
+
     private func playAll() {
         let tracks = selectedTracks
         guard !tracks.isEmpty else { return }
-        player.play(tracks: tracks, source: .none, context: .playlist(id: 0, name: "全平台收藏"))
+        player.play(tracks: tracks, source: .none, origin: queueOrigin, context: .playlist(id: 0, name: "全平台收藏"))
     }
 
     private func shuffleAll() {
         let tracks = selectedTracks
         guard !tracks.isEmpty else { return }
-        player.playShuffled(tracks: tracks, source: .none, context: .playlist(id: 0, name: "全平台收藏"))
+        player.playShuffled(tracks: tracks, source: .none, origin: queueOrigin, context: .playlist(id: 0, name: "全平台收藏"))
     }
 
     private func play(startingAt track: Track) {
         let tracks = selectedTracks
         guard tracks.contains(where: { $0.id == track.id }) else { return }
-        player.play(tracks: tracks, source: .none, startAt: track,
+        player.play(tracks: tracks, source: .none, origin: queueOrigin, startAt: track,
                     context: .playlist(id: 0, name: "全平台收藏"))
     }
 }
